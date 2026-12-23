@@ -63,7 +63,7 @@ namespace PCGExActorDelta
 		constexpr EPropertyFlags SkippedPropertyFlags = CPF_Transient | CPF_DuplicateTransient | CPF_Deprecated;
 
 		/** A subobject records every persistent property: its state is internal and rarely editable. An actor or component
-		 *  records only what can be edited on the instance, never engine bookkeeping, and its root leaves out the relative
+		 *  records only what can be edited on the instance, never engine bookkeeping or editor-only data, and its root leaves out the relative
 		 *  transform, which the spawn point drives. */
 		bool ShouldIncludeProperty(const FProperty* Property, const bool bIsSubobject, const bool bSkipTransformProps)
 		{
@@ -72,7 +72,7 @@ namespace PCGExActorDelta
 				return !Property->HasAnyPropertyFlags(SkippedPropertyFlags);
 			}
 
-			if (!Property->HasAnyPropertyFlags(CPF_Edit) || Property->HasAnyPropertyFlags(CPF_EditConst | CPF_DisableEditOnInstance))
+			if (!Property->HasAnyPropertyFlags(CPF_Edit) || Property->HasAnyPropertyFlags(CPF_EditConst | CPF_DisableEditOnInstance | CPF_EditorOnly))
 			{
 				return false;
 			}
@@ -1181,6 +1181,12 @@ namespace PCGExActorDelta
 
 		for (UActorComponent* Component : Components)
 		{
+			// Absent from a cooked target, where applying its record would create it.
+			if (Component->IsEditorOnly())
+			{
+				continue;
+			}
+
 			UObject* Archetype = Component->GetArchetype();
 			if (!Archetype || Archetype == Component)
 			{
