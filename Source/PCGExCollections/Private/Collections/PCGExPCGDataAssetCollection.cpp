@@ -135,6 +135,14 @@ namespace PCGExPCGDataAssetCollectionInternal
 		}
 	}
 
+	bool HasAnyExport(const TArray<FPCGExPCGDataAssetCollectionEntry*>& Entries)
+	{
+		return Entries.ContainsByPredicate([](const FPCGExPCGDataAssetCollectionEntry* Entry)
+		{
+			return Entry->ExportedDataAsset || !Entry->ExternalExportedDataAsset.IsNull();
+		});
+	}
+
 	/** Compute combined bounds from all spatial data in a PCGDataAsset. */
 	FBox ComputeBoundsFromAsset(const UPCGDataAsset* Asset)
 	{
@@ -585,14 +593,12 @@ void FPCGExPCGDataAssetCollectionEntry::EDITOR_Sanitize()
 {
 	FPCGExAssetCollectionEntry::EDITOR_Sanitize();
 
-	// Only the export-backed sources carry an embedded asset.
+	// Only the export-backed sources carry an export. Its soft refs go too, or the cook would still follow them.
 	if (Source == EPCGExDataAssetEntrySource::DataAsset)
 	{
 		ExportedDataAsset = nullptr;
-		for (FPCGExExportCollectionSlot& Slot : EmbeddedSlots)
-		{
-			Slot.Collection = nullptr;
-		}
+		ExternalExportedDataAsset.Reset();
+		EmbeddedSlots.Reset();
 		ResetEditorContributions();
 	}
 }
@@ -1552,6 +1558,13 @@ void UPCGExPCGDataAssetCollection::CompactSharedFor(FPCGExPCGDataAssetMachinery&
 
 	TArray<PCGExLevelExport::FHandlerRegistration> Registrations;
 	PCGExLevelExport::FHandlerRegistry::Get().GetRegistrations(Registrations);
+
+	// Once no row exports anything, no pick is left that names the shared collections.
+	if (!PCGExPCGDataAssetCollectionInternal::HasAnyExport(State.Entries))
+	{
+		State.SharedSlots->Reset();
+		return;
+	}
 
 	for (const PCGExLevelExport::FHandlerRegistration& Registration : Registrations)
 	{
@@ -2540,7 +2553,8 @@ void UPCGExPCGDataTypeState::EDITOR_OnHostPostStagingRebuild(UPCGExAssetCollecti
 		{
 			return IsInHost(Entry->ExportedDataAsset) || HasSlotInHost(Entry->EmbeddedSlots);
 		});
-		if (!bAnyToStore)
+		const bool bListsLeftOver = !SharedSlots.IsEmpty() && !PCGExPCGDataAssetCollectionInternal::HasAnyExport(State.Entries);
+		if (!bAnyToStore && !bListsLeftOver)
 		{
 			return;
 		}
