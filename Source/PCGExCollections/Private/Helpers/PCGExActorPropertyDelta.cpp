@@ -1187,6 +1187,12 @@ namespace PCGExActorDelta
 				continue;
 			}
 
+			// Created at runtime by the actor itself (a preview mesh), never saved with it: the spawned actor makes its own.
+			if (Component->HasAnyFlags(RF_Transient) && !Actor->HasAnyFlags(RF_Transient))
+			{
+				continue;
+			}
+
 			UObject* Archetype = Component->GetArchetype();
 			if (!Archetype || Archetype == Component)
 			{
