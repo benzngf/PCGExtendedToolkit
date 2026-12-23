@@ -30,6 +30,7 @@
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetRegistry/IAssetRegistry.h"
 #include "Core/PCGExCollectionHelpers.h"
+#include "Core/PCGExCollectionTypeState.h"
 #include "Engine/Level.h"
 #include "HAL/IConsoleManager.h"
 #include "Hash/Blake3.h"
@@ -37,12 +38,101 @@
 #include "Helpers/PCGExCollectionsHelpers.h"
 #include "IAssetTools.h"
 #include "Misc/ScopedSlowTask.h"
+#include "Misc/ScopeExit.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/ObjectAndNameAsStringProxyArchive.h"
 #include "UObject/GCObjectScopeGuard.h"
 #include "UObject/ICookInfo.h"
 #include "UObject/Script.h"
 #include "UObject/StructOnScope.h"
+#endif
+
+#if WITH_EDITOR
+namespace PCGExStagingInputs
+{
+	/** Low byte of every digest. Bump when the digest's own recipe changes: other versions read as "not recorded". */
+	constexpr uint64 Version = 2;
+
+	/** Matches no digest: the row is known not to be staged. */
+	constexpr uint64 NeverStaged = 1;
+
+	/** Authored settings only, as deltas against defaults, refs as paths. Objects the collection owns are read in
+	 *  place of their name, which a duplicate doesn't keep. */
+	struct FArchiveInputs : public FObjectAndNameAsStringProxyArchive
+	{
+		FArchiveInputs(FArchive& Inner, const UObject* InHost, const TSet<const FProperty*>& InExcluded)
+			: FObjectAndNameAsStringProxyArchive(Inner, /*bInLoadIfFindFails=*/ false)
+			, Host(InHost)
+			, Excluded(InExcluded)
+		{
+		}
+
+		using FObjectAndNameAsStringProxyArchive::operator<<;
+
+		virtual bool ShouldSkipProperty(const FProperty* Property) const override
+		{
+			return !Property->HasAnyPropertyFlags(CPF_Edit)
+				|| Property->HasAnyPropertyFlags(CPF_EditConst | CPF_Transient)
+				|| Excluded.Contains(Property);
+		}
+
+		virtual FArchive& operator<<(UObject*& Object) override
+		{
+			if (!Object || Object == Host || !Object->IsIn(Host))
+			{
+				return FObjectAndNameAsStringProxyArchive::operator<<(Object);
+			}
+			AppendObject(Object);
+			return *this;
+		}
+
+		virtual FArchive& operator<<(FObjectPtr& Object) override
+		{
+			UObject* Raw = Object.Get();
+			return *this << Raw;
+		}
+
+		void AppendObject(UObject* Object)
+		{
+			UClass* Class = Object->GetClass();
+			FString ClassPath = Class->GetPathName();
+			*this << ClassPath;
+
+			bool bAlreadyRead = false;
+			Read.Add(Object, &bAlreadyRead);
+			if (!bAlreadyRead)
+			{
+				Class->SerializeTaggedProperties(*this, reinterpret_cast<uint8*>(Object), Class, reinterpret_cast<uint8*>(Class->GetDefaultObject()));
+			}
+		}
+
+		const UObject* Host = nullptr;
+		const TSet<const FProperty*>& Excluded;
+		TSet<const UObject*> Read;
+	};
+
+	void AppendStruct(FArchiveInputs& Ar, const UScriptStruct* Struct, const void* Memory)
+	{
+		const FStructOnScope Defaults(Struct);
+		FString StructPath = Struct->GetPathName();
+		Ar << StructPath;
+		UScriptStruct* MutableStruct = const_cast<UScriptStruct*>(Struct);
+		MutableStruct->SerializeTaggedProperties(Ar, static_cast<uint8*>(const_cast<void*>(Memory)), MutableStruct, const_cast<uint8*>(Defaults.GetStructMemory()));
+	}
+
+	uint64 Fold(const TArray<uint8>& Bytes)
+	{
+		uint64 Digest = 0;
+		const FBlake3Hash Hash = FBlake3::HashBuffer(Bytes.GetData(), Bytes.Num());
+		FMemory::Memcpy(&Digest, Hash.GetBytes(), sizeof(Digest));
+		return (Digest & ~uint64(0xFF)) | Version;
+	}
+
+	bool IsRecorded(const uint64 Digest)
+	{
+		return Digest == NeverStaged || (Digest & 0xFF) == Version;
+	}
+}
 #endif
 
 bool FPCGExEntryAccessResult::IsType(PCGExAssetCollection::FTypeId TypeId) const
@@ -1280,6 +1370,29 @@ void UPCGExAssetCollection::PreSave(const FObjectPreSaveContext ObjectSaveContex
 	}
 
 	Super::PreSave(ObjectSaveContext);
+
+#if WITH_EDITOR
+	// After Super: its OnObjectPreSave broadcast may re-stage. An undo can have restored an older digest than the one
+	// the exports on disk were staged from, and a row nothing staged must still read as such on the next load.
+	if (!ObjectSaveContext.IsCooking())
+	{
+		ForEachEntry([this](FPCGExAssetCollectionEntry* Entry, int32)
+		{
+			if (!Entry)
+			{
+				return;
+			}
+			if (const uint64* Staged = Entry->EntryId != 0 ? EDITOR_StagedInputs.Find(Entry->EntryId) : nullptr)
+			{
+				Entry->StagingInputDigest = *Staged;
+			}
+			else if (Entry->StagingInputDigest == 0 && Entry->Staging.Path.IsNull())
+			{
+				Entry->StagingInputDigest = PCGExStagingInputs::NeverStaged;
+			}
+		});
+	}
+#endif
 }
 
 void UPCGExAssetCollection::PostLoad()
@@ -1422,6 +1535,20 @@ void UPCGExAssetCollection::RebuildStagingData(bool bRecursive)
 		InEntry->PostUpdateStaging();
 	});
 	InvalidateCache();
+
+#if WITH_EDITOR
+	// Code that stages through here (generated collections, shared slots) did stage the current inputs.
+	if (GetPackage() != GetTransientPackage())
+	{
+		FStagingInputScope Scope;
+		EDITOR_InitStagingInputScope(Scope);
+		ForEachEntry([this, &Scope](FPCGExAssetCollectionEntry* InEntry, int32 i)
+		{
+			EDITOR_RecordStagingInputs(InEntry, i, Scope);
+		});
+		EDITOR_StagedRowCount = NumEntries();
+	}
+#endif
 }
 
 bool UPCGExAssetCollection::BuildCacheFromEntryPtrs(TConstArrayView<FPCGExAssetCollectionEntry*> InEntries)
@@ -1553,6 +1680,13 @@ bool UPCGExAssetCollection::SyncEntryIds()
 			while (InEntry->EntryId == 0 || SeenIds.Contains(InEntry->EntryId));
 			SeenIds.Add(InEntry->EntryId);
 			bAnyChanged = true;
+#if WITH_EDITOR
+			if (bAlreadySeen)
+			{
+				// Its staging is the original's, generated objects included.
+				InEntry->StagingInputDigest = PCGExStagingInputs::NeverStaged;
+			}
+#endif
 		}
 	});
 
@@ -2091,10 +2225,8 @@ void UPCGExAssetCollection::PostEditChangeProperty(FPropertyChangedEvent& Proper
 
 	EDITOR_SetDirty();
 
-	if (!bSuppressStagingRebuild)
-	{
-		EDITOR_RebuildStagingData();
-	}
+	// Compares inputs, never the event: undo, scripts and wrapper details panels raise events that name no property.
+	EDITOR_RestageChangedEntries(/*bIncludeUnknown=*/ true);
 }
 
 const FPCGExPropertySchemaCollection* UPCGExAssetCollection::EDITOR_GetRowSchema() const
@@ -2458,6 +2590,8 @@ void UPCGExAssetCollection::EDITOR_CommitHookChanges()
 
 void UPCGExAssetCollection::EDITOR_FinalizeStagingRebuild(bool bHasChanges)
 {
+	EDITOR_StagedRowCount = NumEntries();
+
 	// Suppressed like the batch path: an override that rebuilds this collection must not open a
 	// nested session and release the live pipeline contexts.
 	auto RunNativePost = [this]()
@@ -2549,17 +2683,40 @@ void UPCGExAssetCollection::EDITOR_SnapshotForComparison(TArray<uint8>& OutBytes
 
 	FMemoryWriter Writer(OutBytes, /*bIsPersistent=*/true);
 
+	// Recording the inputs a row was staged from is not a change.
+	struct FSnapshotArchive : public FObjectAndNameAsStringProxyArchive
+	{
+		using FObjectAndNameAsStringProxyArchive::FObjectAndNameAsStringProxyArchive;
+
+		virtual bool ShouldSkipProperty(const FProperty* Property) const override
+		{
+			return Property->GetFName() == GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, StagingInputDigest)
+				|| FObjectAndNameAsStringProxyArchive::ShouldSkipProperty(Property);
+		}
+	};
+
 	// Refs as path strings: a reallocated pointer must not read as a content change. ArNoDelta
 	// forces absolute state -- delta-vs-defaults elides the fields a hook is likeliest to reset.
-	FObjectAndNameAsStringProxyArchive Ar(Writer, /*bInLoadIfFindFails=*/false);
+	FSnapshotArchive Ar(Writer, /*bInLoadIfFindFails=*/false);
 	Ar.ArNoDelta = true;
 
 	Serialize(Ar);
 }
 
+namespace PCGExAssetCollectionSession
+{
+	uint32 NextFullRestage()
+	{
+		static uint32 Serial = 0;
+		Serial = Serial == MAX_uint32 ? 1 : Serial + 1;
+		return Serial;
+	}
+}
+
 void UPCGExAssetCollection::EDITOR_RebuildStagingData()
 {
 	InvalidateCache();
+	TGuardValue<uint32> FullRestage(EDITOR_FullRestageSession, PCGExAssetCollectionSession::NextFullRestage());
 
 	if (EDITOR_PostStagingRebuildSuppressDepth == 0)
 	{
@@ -2802,6 +2959,36 @@ uint64 UPCGExAssetCollection::EDITOR_ComputeEntrySourceFingerprint(const FPCGExA
 	return PCGExAssetCollectionFingerprint::Compute(InEntry, Cache, bLoadedMustMatch);
 }
 
+void UPCGExAssetCollection::EDITOR_GetStaleEntries(TArray<int32>& OutIndices) const
+{
+	FSourceFingerprintCache FingerprintCache;
+	ForEachEntry([&OutIndices, &FingerprintCache](const FPCGExAssetCollectionEntry* InEntry, int32 i)
+	{
+		// No baseline -- treating it as stale would mass-rebuild the project on first load.
+		if (InEntry->bIsSubCollection || InEntry->StagingSourceFingerprint == 0)
+		{
+			return;
+		}
+
+		// 0: not knowing isn't knowing it changed.
+		const uint64 Current = EDITOR_ComputeEntrySourceFingerprint(InEntry, &FingerprintCache);
+		if (Current != 0 && Current != InEntry->StagingSourceFingerprint)
+		{
+			OutIndices.Add(i);
+		}
+	});
+}
+
+FString UPCGExAssetCollection::EDITOR_DescribeEntries(const TConstArrayView<int32> Indices) const
+{
+	return FString::JoinBy(Indices, TEXT(", "), [this](const int32 Index)
+	{
+		const FPCGExAssetCollectionEntry* Entry = GetEntryAtRawIndex(Index);
+		const FString Name = Entry ? Entry->EDITOR_GetDisplayName() : FString();
+		return Name.IsEmpty() ? FString::FromInt(Index) : FString::Printf(TEXT("%d (%s)"), Index, *Name);
+	});
+}
+
 int32 UPCGExAssetCollection::EDITOR_RebuildStaleEntries()
 {
 	if (bSuppressStagingRebuild)
@@ -2809,35 +2996,15 @@ int32 UPCGExAssetCollection::EDITOR_RebuildStaleEntries()
 		return 0;
 	}
 
+	TArray<int32> StaleIndices;
+	EDITOR_GetStaleEntries(StaleIndices);
+
 	// Stale identity by EntryId, not raw index: OnPreRebuild may add or remove entries before the batch.
 	TSet<int32> StaleIds;
-	FSourceFingerprintCache FingerprintCache;
-	ForEachEntry([&StaleIds, &FingerprintCache](const FPCGExAssetCollectionEntry* InEntry, int32 /*i*/)
+	for (const int32 Index : StaleIndices)
 	{
-		if (InEntry->bIsSubCollection)
-		{
-			return;
-		}
-
-		// No baseline -- treating it as stale would mass-rebuild the project on first load.
-		if (InEntry->StagingSourceFingerprint == 0)
-		{
-			return;
-		}
-
-		const uint64 Current = EDITOR_ComputeEntrySourceFingerprint(InEntry, &FingerprintCache);
-
-		// Not knowing isn't knowing it changed.
-		if (Current == 0)
-		{
-			return;
-		}
-
-		if (Current != InEntry->StagingSourceFingerprint)
-		{
-			StaleIds.Add(InEntry->EntryId);
-		}
-	});
+		StaleIds.Add(GetMutableEntryRaw(Index)->EntryId);
+	}
 
 	if (StaleIds.IsEmpty())
 	{
@@ -2850,7 +3017,239 @@ int32 UPCGExAssetCollection::EDITOR_RebuildStaleEntries()
 	});
 }
 
-int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(const FPCGExAssetCollectionEntry*)> Filter)
+void UPCGExAssetCollection::EDITOR_GetNonStagingProperties(TSet<const FProperty*>& OutProperties) const
+{
+	auto Add = [&OutProperties](const UStruct* Struct, const FName Name)
+	{
+		if (const FProperty* Property = Struct->FindPropertyByName(Name); ensure(Property))
+		{
+			OutProperties.Add(Property);
+		}
+	};
+
+	// Not staged from, and read by the consumers at runtime, or labels.
+	const UStruct* Entry = FPCGExAssetCollectionEntry::StaticStruct();
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, Weight));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, Category));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, Tags));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, PropertyOverrides));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, GrammarSource));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, SubGrammarMode));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, AssetGrammar));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, VariationMode));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, Variations));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, ScaleToFitSource));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, ScaleToFit));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, JustificationSource));
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, Justification));
+	// The output. Its authored parts (user sockets, the bounds modifier) are kept by a re-stage and applied by the cache.
+	Add(Entry, GET_MEMBER_NAME_CHECKED(FPCGExAssetCollectionEntry, Staging));
+
+	const UStruct* Collection = StaticClass();
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, Notes));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, CollectionTags));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalVariationMode));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalVariations));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalGrammarMode));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalAssetGrammar));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalScaleToFitMode));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalScaleToFit));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalJustificationMode));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GlobalJustification));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, SubCollectionGrammar));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, bDoNotIgnoreInvalidEntries));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, GenericAllowedClass));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, CollectionProperties));
+	Add(Collection, GET_MEMBER_NAME_CHECKED(UPCGExAssetCollection, CategoryOverrides));
+
+	// Each row is read on its own.
+	if (const FArrayProperty* Entries = FindEntriesProperty(GetClass()))
+	{
+		OutProperties.Add(Entries);
+	}
+}
+
+void UPCGExAssetCollection::EDITOR_InitStagingInputScope(FStagingInputScope& OutScope) const
+{
+	EDITOR_GetNonStagingProperties(OutScope.Excluded);
+
+	TArray<uint8> Bytes;
+	FMemoryWriter Writer(Bytes, /*bIsPersistent=*/ true);
+	PCGExStagingInputs::FArchiveInputs Ar(Writer, this, OutScope.Excluded);
+	Ar.AppendObject(const_cast<UPCGExAssetCollection*>(this));
+	OutScope.HostDigest = PCGExStagingInputs::Fold(Bytes);
+}
+
+uint64 UPCGExAssetCollection::EDITOR_ComputeStagingInputs(const FPCGExAssetCollectionEntry* InEntry, const int32 EntryIndex, FStagingInputScope& Scope) const
+{
+	const UScriptStruct* EntryStruct = InEntry ? EDITOR_GetEntryScriptStruct(EntryIndex) : nullptr;
+	if (!EntryStruct)
+	{
+		return 0;
+	}
+
+	const PCGExAssetCollection::FTypeId TypeId = InEntry->GetTypeId();
+	uint64* TypeDigest = Scope.TypeDigests.Find(TypeId);
+	if (!TypeDigest)
+	{
+		// Per-type settings through the seams a heterogeneous host stores them behind, so that one type's settings
+		// re-stage that type's rows alone.
+		TArray<uint8> Bytes;
+		FMemoryWriter Writer(Bytes, /*bIsPersistent=*/ true);
+		PCGExStagingInputs::FArchiveInputs Ar(Writer, this, Scope.Excluded);
+
+		PCGExAssetCollection::FTypeInfo Info;
+		if (PCGExAssetCollection::FTypeRegistry::Get().GetInfoResolved(TypeId, Info))
+		{
+			if (Info.GlobalsStruct)
+			{
+				FStructOnScope Globals(Info.GlobalsStruct);
+				if (GetTypeGlobalsInternal(Info.GlobalsStruct, *reinterpret_cast<FPCGExCollectionTypeGlobals*>(Globals.GetStructMemory())))
+				{
+					PCGExStagingInputs::AppendStruct(Ar, Info.GlobalsStruct, Globals.GetStructMemory());
+				}
+			}
+			if (Info.StateClass.IsValid())
+			{
+				if (UPCGExCollectionTypeState* TypeState = FindTypeState(Info.StateClass.Get()))
+				{
+					Ar.AppendObject(TypeState);
+				}
+			}
+		}
+		TypeDigest = &Scope.TypeDigests.Add(TypeId, PCGExStagingInputs::Fold(Bytes));
+	}
+
+	TArray<uint8> Bytes;
+	FMemoryWriter Writer(Bytes, /*bIsPersistent=*/ true);
+	PCGExStagingInputs::FArchiveInputs Ar(Writer, this, Scope.Excluded);
+	Ar << Scope.HostDigest;
+	Ar << *TypeDigest;
+	PCGExStagingInputs::AppendStruct(Ar, EntryStruct, InEntry);
+	return PCGExStagingInputs::Fold(Bytes);
+}
+
+void UPCGExAssetCollection::EDITOR_RecordStagingInputs(FPCGExAssetCollectionEntry* InEntry, const int32 EntryIndex, FStagingInputScope& Scope)
+{
+	InEntry->StagingInputDigest = EDITOR_ComputeStagingInputs(InEntry, EntryIndex, Scope);
+	if (InEntry->EntryId != 0)
+	{
+		EDITOR_StagedInputs.Add(InEntry->EntryId, InEntry->StagingInputDigest);
+	}
+}
+
+bool UPCGExAssetCollection::EDITOR_NeedsRestage(const FPCGExAssetCollectionEntry* InEntry, const int32 EntryIndex, FStagingInputScope& Scope, const bool bIncludeUnknown) const
+{
+	if (!InEntry)
+	{
+		return false;
+	}
+
+	const uint64 Current = EDITOR_ComputeStagingInputs(InEntry, EntryIndex, Scope);
+	if (Current == 0)
+	{
+		return bIncludeUnknown;
+	}
+
+	const uint64* Session = InEntry->EntryId != 0 ? EDITOR_StagedInputs.Find(InEntry->EntryId) : nullptr;
+	const uint64 Staged = Session ? *Session : InEntry->StagingInputDigest;
+	if (!PCGExStagingInputs::IsRecorded(Staged))
+	{
+		return bIncludeUnknown || InEntry->Staging.Path.IsNull();
+	}
+	if (Staged != Current || !InEntry->EDITOR_IsStagingIntact(this))
+	{
+		return true;
+	}
+	return bIncludeUnknown && InEntry->bIsSubCollection;
+}
+
+void UPCGExAssetCollection::EDITOR_GetUnstagedEntries(TArray<int32>& OutIndices) const
+{
+	FStagingInputScope Scope;
+	EDITOR_InitStagingInputScope(Scope);
+	ForEachEntry([this, &OutIndices, &Scope](const FPCGExAssetCollectionEntry* InEntry, int32 i)
+	{
+		if (EDITOR_NeedsRestage(InEntry, i, Scope, /*bIncludeUnknown=*/ false))
+		{
+			OutIndices.Add(i);
+		}
+	});
+}
+
+void UPCGExAssetCollection::EDITOR_AdoptLoadedStaging()
+{
+	FStagingInputScope Scope;
+	EDITOR_InitStagingInputScope(Scope);
+	ForEachEntry([this, &Scope](FPCGExAssetCollectionEntry* InEntry, int32 i)
+	{
+		if (!InEntry || PCGExStagingInputs::IsRecorded(InEntry->StagingInputDigest))
+		{
+			return;
+		}
+
+		// A source and no staged path: nothing ever staged it. Without a source there is nothing to stage.
+		if (InEntry->Staging.Path.IsNull())
+		{
+			TSet<FSoftObjectPath> Sources;
+			InEntry->EDITOR_GetSourceAssetPaths(Sources);
+			if (!Sources.IsEmpty())
+			{
+				return;
+			}
+		}
+		InEntry->StagingInputDigest = EDITOR_ComputeStagingInputs(InEntry, i, Scope);
+	});
+	EDITOR_StagedRowCount = NumEntries();
+}
+
+int32 UPCGExAssetCollection::EDITOR_RestageChangedEntries(const bool bIncludeUnknown)
+{
+	if (bSuppressStagingRebuild)
+	{
+		return 0;
+	}
+
+	// Identity first: a duplicated row still answers for the one it was copied from.
+	bool bRowSetChanged = SyncEntryIds() || (EDITOR_StagedRowCount != INDEX_NONE && EDITOR_StagedRowCount != NumEntries());
+
+	TSet<int32> ChangedIds;
+	{
+		FStagingInputScope Scope;
+		EDITOR_InitStagingInputScope(Scope);
+		ForEachEntry([this, bIncludeUnknown, &bRowSetChanged, &ChangedIds, &Scope](FPCGExAssetCollectionEntry* InEntry, int32 i)
+		{
+			if (EDITOR_NeedsRestage(InEntry, i, Scope, bIncludeUnknown))
+			{
+				ChangedIds.Add(InEntry->EntryId);
+			}
+			// Picks are packed from this index. -1 is a row never staged, which its first staging tells apart.
+			else if (InEntry && InEntry->Staging.InternalIndex != i && InEntry->Staging.InternalIndex != -1)
+			{
+				InEntry->Staging.InternalIndex = i;
+				bRowSetChanged = true;
+			}
+		});
+	}
+
+	if (ChangedIds.IsEmpty() && !bRowSetChanged)
+	{
+		return 0;
+	}
+
+	if (bRowSetChanged)
+	{
+		InvalidateCache();
+		(void)MarkPackageDirty();
+	}
+
+	return EDITOR_RebuildEntriesStaging([&ChangedIds](const FPCGExAssetCollectionEntry* InEntry)
+	{
+		return ChangedIds.Contains(InEntry->EntryId);
+	}, bRowSetChanged);
+}
+
+int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(const FPCGExAssetCollectionEntry*)> Filter, const bool bRowSetChanged)
 {
 	if (bSuppressStagingRebuild)
 	{
@@ -2858,7 +3257,7 @@ int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(cons
 	}
 
 	// No match, no session -- the pre-rebuild hooks would run for nothing.
-	bool bAnyMatch = false;
+	bool bAnyMatch = bRowSetChanged;
 	ForEachEntry([&Filter, &bAnyMatch](const FPCGExAssetCollectionEntry* InEntry, int32 /*i*/)
 	{
 		bAnyMatch = bAnyMatch || Filter(InEntry);
@@ -2869,8 +3268,13 @@ int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(cons
 		return 0;
 	}
 
-	EDITOR_DispatchPipelinePreRebuild();
-	EDITOR_RunTypeStatesPreStaging();
+	// An edit made by a post-rebuild override re-stages inside the session that runs it.
+	const bool bOwnsSession = EDITOR_PostStagingRebuildSuppressDepth == 0;
+	if (bOwnsSession)
+	{
+		EDITOR_DispatchPipelinePreRebuild();
+		EDITOR_RunTypeStatesPreStaging();
+	}
 
 	// Matched again after the hooks: OnPreRebuild may add or remove entries before the batch.
 	TArray<int32> Indices;
@@ -2881,6 +3285,9 @@ int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(cons
 			Indices.Add(i);
 		}
 	});
+
+	const bool bEveryRow = !Indices.IsEmpty() && Indices.Num() == NumEntries();
+	TGuardValue<uint32> FullRestage(EDITOR_FullRestageSession, bEveryRow ? PCGExAssetCollectionSession::NextFullRestage() : EDITOR_FullRestageSession);
 
 	int32 NumChanged = 0;
 	{
@@ -2895,8 +3302,17 @@ int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(cons
 		}
 	}
 
+	if (!Indices.IsEmpty())
+	{
+		UE_LOG(LogPCGEx, Log, TEXT("'%s': re-staged %d of %d rows, %d changed: %s"),
+		       *GetPathName(), Indices.Num(), NumEntries(), NumChanged, *EDITOR_DescribeEntries(Indices));
+	}
+
 	// The tail skips the native post work and the thumbnail bake itself when nothing changed.
-	EDITOR_FinalizeStagingRebuild(NumChanged > 0);
+	if (bOwnsSession)
+	{
+		EDITOR_FinalizeStagingRebuild(NumChanged > 0 || bRowSetChanged);
+	}
 	return NumChanged;
 }
 
@@ -2936,6 +3352,14 @@ bool UPCGExAssetCollection::EDITOR_RestageEntryIfChanged(FPCGExAssetCollectionEn
 
 	EDITOR_DispatchPipelineEntry(EntryIndex, InEntry->bIsSubCollection);
 
+	// Written once the verdict is in: what the row was staged from is a record, not a change.
+	ON_SCOPE_EXIT
+	{
+		FStagingInputScope Scope;
+		EDITOR_InitStagingInputScope(Scope);
+		EDITOR_RecordStagingInputs(InEntry, EntryIndex, Scope);
+	};
+
 	// Undiffable row: can't prove it unchanged, so report changed.
 	if (!EntryStruct)
 	{
@@ -2974,6 +3398,11 @@ bool UPCGExAssetCollection::EDITOR_RebuildEntryStaging(int32 EntryIndex)
 	TGuardValue<int32> HookSuppressGuard(
 		EDITOR_PostStagingRebuildSuppressDepth,
 		EDITOR_PostStagingRebuildSuppressDepth + (bEDITOR_PipelineDispatchGuard ? 1 : 0));
+
+	// A one-row collection re-stages whole.
+	TGuardValue<uint32> FullRestage(
+		EDITOR_FullRestageSession,
+		EDITOR_FullRestageSession == 0 && NumEntries() == 1 ? PCGExAssetCollectionSession::NextFullRestage() : EDITOR_FullRestageSession);
 
 	// Direct single-entry sessions fire the pre hook themselves; batch loops (stale entries)
 	// already fired it before suppressing.

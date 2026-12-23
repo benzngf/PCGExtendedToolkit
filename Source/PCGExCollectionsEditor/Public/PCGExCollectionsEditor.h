@@ -26,6 +26,7 @@ private:
 	FDelegateHandle OnFilesLoadedHandle;
 	FDelegateHandle OnAssetUpdatedOnDiskHandle;
 	FDelegateHandle OnObjectsReinstancedHandle;
+	FDelegateHandle OnObjectPropertyChangedHandle;
 	FDelegateHandle OnAssetLoadedHandle;
 	FDelegateHandle OnPostEngineInitHandle;
 	FDelegateHandle OnPackageSavedHandle;
@@ -67,6 +68,7 @@ private:
 	// The three staleness triggers: source re-saved, Blueprint recompiled, collection loaded.
 	void OnAssetUpdatedOnDisk(const FAssetData& AssetData);
 	void OnObjectsReinstanced(const TMap<UObject*, UObject*>& OldToNewMap);
+	void OnObjectPropertyChanged(UObject* Object, struct FPropertyChangedEvent& Event);
 	void OnAssetLoaded(UObject* InObject);
 
 	void QueueSourceRestage(const FAssetData& AssetData, bool bReinstanced);

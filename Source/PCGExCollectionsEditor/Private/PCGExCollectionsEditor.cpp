@@ -135,6 +135,7 @@ void FPCGExCollectionsEditorModule::StartupModule()
 	// Subscribed here, not in OnFilesLoaded: unlike OnAssetUpdatedOnDisk this doesn't fire
 	// spuriously during the initial scan, and its stale check waits for the registry to stop gathering.
 	OnAssetLoadedHandle = FCoreUObjectDelegates::OnAssetLoaded.AddRaw(this, &FPCGExCollectionsEditorModule::OnAssetLoaded);
+	OnObjectPropertyChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddRaw(this, &FPCGExCollectionsEditorModule::OnObjectPropertyChanged);
 
 	// Coordinated external-package save: when a saved package hosts an
 	// IPCGExExternalPackageProducer, its dirty generated packages save alongside it.
@@ -186,6 +187,7 @@ void FPCGExCollectionsEditorModule::ShutdownModule()
 	}
 	FCoreUObjectDelegates::OnObjectsReinstanced.Remove(OnObjectsReinstancedHandle);
 	FCoreUObjectDelegates::OnAssetLoaded.Remove(OnAssetLoadedHandle);
+	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(OnObjectPropertyChangedHandle);
 	FCoreDelegates::GetOnPostEngineInit().Remove(OnPostEngineInitHandle);
 	UPackage::PackageSavedWithContextEvent.Remove(OnPackageSavedHandle);
 
@@ -215,10 +217,6 @@ void FPCGExCollectionsEditorModule::QueueSourceRestage(const FAssetData& AssetDa
 {
 	// Never during a cook: it must stay read-only w.r.t. source content.
 	if (!GEditor || !GEditor->IsTimerManagerValid() || IsRunningCookCommandlet())
-	{
-		return;
-	}
-	if (!GetDefault<UPCGExCollectionsEditorSettings>()->bAutoRebuildOnStale)
 	{
 		return;
 	}
@@ -355,11 +353,8 @@ void FPCGExCollectionsEditorModule::RestagePendingSources()
 	TMap<TWeakObjectPtr<UPCGExAssetCollection>, FPendingSourceRestage> Pending = MoveTemp(PendingSourceRestages);
 	PendingSourceRestages.Reset();
 
-	// The preference may have been turned off while the burst settled.
-	if (!GetDefault<UPCGExCollectionsEditorSettings>()->bAutoRebuildOnStale)
-	{
-		return;
-	}
+	// Off: the same rows are named in a warning instead.
+	const bool bRestage = GetDefault<UPCGExCollectionsRestageSettings>()->bAutoRebuildOnStale;
 
 	for (const TPair<TWeakObjectPtr<UPCGExAssetCollection>, FPendingSourceRestage>& PendingPair : Pending)
 	{
@@ -376,7 +371,7 @@ void FPCGExCollectionsEditorModule::RestagePendingSources()
 
 		// One session per collection. Entries match on their advertised source packages, not Staging.Path (an
 		// export-backed entry stages into the collection's own package); package names also cover BP "_C" paths.
-		Collection->EDITOR_RebuildEntriesStaging([&Sources, &FingerprintCache](const FPCGExAssetCollectionEntry* InEntry)
+		auto IsOutdated = [&Sources, &FingerprintCache](const FPCGExAssetCollectionEntry* InEntry)
 		{
 			if (InEntry->bIsSubCollection)
 			{
@@ -406,7 +401,23 @@ void FPCGExCollectionsEditorModule::RestagePendingSources()
 			// tool restaged first). Unknown (0) re-stages.
 			const uint64 Current = UPCGExAssetCollection::EDITOR_ComputeEntrySourceFingerprint(InEntry, &FingerprintCache);
 			return Current == 0 || Current != InEntry->StagingSourceFingerprint;
-		});
+		};
+
+		if (!bRestage)
+		{
+			TArray<int32> Outdated;
+			Collection->ForEachEntry([&Outdated, &IsOutdated](const FPCGExAssetCollectionEntry* InEntry, int32 i)
+			{
+				if (InEntry && IsOutdated(InEntry))
+				{
+					Outdated.Add(i);
+				}
+			});
+			PCGExCollectionEditorUtils::WarnRowsNotRestaged(Collection, Outdated, TEXT("their source changed"));
+			continue;
+		}
+
+		Collection->EDITOR_RebuildEntriesStaging(IsOutdated);
 
 		// One tick restages them all: release each collection's level reads before the next one's.
 		PCGExCollections::FlushLevelReadReleases();
@@ -419,6 +430,11 @@ void FPCGExCollectionsEditorModule::OnAssetLoaded(UObject* InObject)
 	if (!Collection)
 	{
 		return;
+	}
+
+	if (!IsRunningCookCommandlet())
+	{
+		Collection->EDITOR_AdoptLoadedStaging();
 	}
 
 	// Never during a cook -- WITH_EDITOR is still 1 there, so this guard is load-bearing: a cook
@@ -458,12 +474,6 @@ void FPCGExCollectionsEditorModule::FlushPendingStaleChecks()
 		return;
 	}
 
-	if (!GetDefault<UPCGExCollectionsEditorSettings>()->bRebuildStaleEntriesOnOpen)
-	{
-		PendingStaleChecks.Reset();
-		return;
-	}
-
 	// A gathering registry answers "cannot determine" for what it hasn't seen yet: ask once it is done.
 	if (IAssetRegistry::GetChecked().IsGathering())
 	{
@@ -487,6 +497,12 @@ void FPCGExCollectionsEditorModule::FlushPendingStaleChecks()
 	{
 		if (UPCGExAssetCollection* Loaded = WeakCollection.Get())
 		{
+			if (!GetDefault<UPCGExCollectionsRestageSettings>()->bRebuildStaleEntriesOnOpen)
+			{
+				PCGExCollectionEditorUtils::ReportStaleEntries(Loaded);
+				continue;
+			}
+
 			Loaded->EDITOR_RebuildStaleEntries();
 
 			// Every collection loaded in one frame checks on the same tick: release each one's level reads in turn.
@@ -583,6 +599,22 @@ void FPCGExCollectionsEditorModule::FlushPendingExternalPackageSaves()
 	}
 }
 
+void FPCGExCollectionsEditorModule::OnObjectPropertyChanged(UObject* Object, FPropertyChangedEvent& Event)
+{
+	// An exporter, a type state or anything else a collection owns: a details panel notifies the collection next, a
+	// script notifies the object alone. A collection answers for itself in PostEditChangeProperty.
+	if (!Object || Event.ChangeType == EPropertyChangeType::Interactive || Object->IsA<UPCGExAssetCollection>() || IsRunningCookCommandlet())
+	{
+		return;
+	}
+
+	UPCGExAssetCollection* Collection = Object->GetTypedOuter<UPCGExAssetCollection>();
+	if (Collection && Collection->IsAsset() && !Collection->EDITOR_IsStaging())
+	{
+		Collection->EDITOR_RestageChangedEntries(/*bIncludeUnknown=*/ false);
+	}
+}
+
 void FPCGExCollectionsEditorModule::OnObjectsReinstanced(const TMap<UObject*, UObject*>& OldToNewMap)
 {
 	if (!GEditor)
@@ -591,10 +623,6 @@ void FPCGExCollectionsEditorModule::OnObjectsReinstanced(const TMap<UObject*, UO
 	}
 	// Failsafe for early startup
 	if (!GEditor->IsTimerManagerValid())
-	{
-		return;
-	}
-	if (!GetDefault<UPCGExCollectionsEditorSettings>()->bAutoRebuildOnStale)
 	{
 		return;
 	}

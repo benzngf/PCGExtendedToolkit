@@ -57,15 +57,41 @@ public:
 	UPROPERTY(EditAnywhere, config, Category = Settings)
 	bool bAsyncLoadPickerClasses = true;
 
-	/** Auto-rebuild an entry's staging when its referenced asset is saved. Per-entry scope (only the affected entry rebuilds). Disable if you prefer manual rebuilds only. */
-	UPROPERTY(EditAnywhere, config, Category = Settings)
-	bool bAutoRebuildOnStale = true;
-
-	/** When a collection loads in the editor, re-stage entries whose source packages' content digest no longer matches the fingerprint recorded at their last rebuild (content, not file dates -- VCS checkouts rewrite mtimes). Catches changes made offline between sessions. Entries with no recorded fingerprint (never rebuilt since fingerprints landed) are skipped until a manual rebuild sets the baseline. */
-	UPROPERTY(EditAnywhere, config, Category = Settings)
-	bool bRebuildStaleEntriesOnOpen = true;
-
 	/** Return true when the hidden set changed; a change saves the config and broadcasts. */
 	bool SetCategoryGroupHidden(FName Group, bool bHidden);
 	bool SetCategoryGroupsHidden(TConstArrayView<FName> Groups, bool bHidden);
+};
+
+/**
+ * What re-stages on its own when a source changes outside the collection. Kept apart from the settings above: those save
+ * per user, and that save writes every property of the class, which would pin a project's choice in each user's config.
+ */
+UCLASS(Config=Editor, DefaultConfig, meta=(DisplayName="PCGEx | Collections Restaging", Description="When PCGEx collections re-stage by themselves"))
+class PCGEXCOLLECTIONSEDITOR_API UPCGExCollectionsRestageSettings : public UDeveloperSettings
+{
+	GENERATED_BODY()
+
+public:
+	virtual FName GetContainerName() const override
+	{
+		return "Editor";
+	}
+
+	virtual FName GetCategoryName() const override
+	{
+		return "Plugins";
+	}
+
+	virtual FName GetSectionName() const override
+	{
+		return "PCGEx | Collections Restaging";
+	}
+
+	/** Auto-rebuild an entry's staging when its referenced asset is saved. Per-entry scope (only the affected entry rebuilds). Off: a warning names the affected entries instead. Editing an entry re-stages it either way. */
+	UPROPERTY(EditAnywhere, config, Category = Settings)
+	bool bAutoRebuildOnStale = true;
+
+	/** When a collection loads in the editor, re-stage entries whose source packages' content digest no longer matches the fingerprint recorded at their last rebuild (content, not file dates -- VCS checkouts rewrite mtimes). Catches changes made offline between sessions. Entries with no recorded fingerprint (never rebuilt since fingerprints landed) are skipped until a manual rebuild sets the baseline. Off: a warning names the entries instead. */
+	UPROPERTY(EditAnywhere, config, Category = Settings)
+	bool bRebuildStaleEntriesOnOpen = true;
 };

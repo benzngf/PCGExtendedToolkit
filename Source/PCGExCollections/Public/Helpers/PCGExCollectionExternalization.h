@@ -36,6 +36,10 @@ namespace PCGExSharedCompact
 	 */
 	PCGEXCOLLECTIONS_API FSoftObjectPath ExternalizeUObject(UObject* Source, const FString& DesiredPackagePath, const FString& DesiredAssetName);
 
+	/** True when Source already is what ExternalizeUObject would make it: a caller that did not regenerate it can leave
+	 *  its package clean. */
+	PCGEXCOLLECTIONS_API bool IsExternalizedAs(const UObject* Source, const FString& DesiredPackagePath, const FString& DesiredAssetName);
+
 	/**
 	 * Reverse of ExternalizeUObject (soft-external variant): load External, rename it back into
 	 * NewOuter, populate Instanced, reset External. Skips when Instanced is already set so a live

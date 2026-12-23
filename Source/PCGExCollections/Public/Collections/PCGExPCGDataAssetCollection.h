@@ -168,6 +168,7 @@ struct PCGEXCOLLECTIONS_API FPCGExPCGDataAssetCollectionEntry : public FPCGExAss
 	virtual void EDITOR_Sanitize() override;
 	virtual void EDITOR_OnCopied(const FPCGExAssetCollectionEntry* Original) override;
 	virtual void EDITOR_GetSourceAssetPaths(TSet<FSoftObjectPath>& OutPaths) const override;
+	virtual bool EDITOR_IsStagingIntact(const UPCGExAssetCollection* Host) const override;
 	virtual FSoftObjectPath EDITOR_GetThumbnailAssetPath() const override;
 	virtual FSoftObjectPath EDITOR_GetActivationAssetPath() const override;
 
@@ -224,8 +225,8 @@ private:
  * from its own state (MakeMachinery); heterogeneous hosts compose it from their per-type state.
  *
  * SharedSlots POINTS TO the host state's storage so the cores mutate the real refs.
- * Entries is the PCGData-typed LEAF payload view in host order -- external-asset naming uses
- * the view index, which matches the raw entry index on typed collections.
+ * Entries is the PCGData-typed LEAF payload view in host order. External-asset names carry a number per
+ * row, see UPCGExPCGDataAssetCollection::ResolveExportNumbers.
  */
 struct PCGEXCOLLECTIONS_API FPCGExPCGDataAssetMachinery
 {
@@ -233,6 +234,9 @@ struct PCGEXCOLLECTIONS_API FPCGExPCGDataAssetMachinery
 	TArray<FPCGExPCGDataAssetCollectionEntry*> Entries;
 
 	TArray<FPCGExExportCollectionSlot>* SharedSlots = nullptr;
+
+	/** The type state's ExportWriters, filled by ExternalizeExportedDataAssetsFor. Optional. */
+	TMap<FSoftObjectPath, int32>* ExportWriters = nullptr;
 
 	bool bExternalActive = false;
 	FString ExportFolderPath;
@@ -338,8 +342,7 @@ public:
 
 	/**
 	 * Compose the machinery view: HOST identity (outer/GUID) + THIS state's storage + the
-	 * host's PCGDataAsset-typed entry payloads in host order. External-asset naming uses the
-	 * view index -- stable as long as row order is, same contract as the typed collection.
+	 * host's PCGDataAsset-typed entry payloads in host order.
 	 */
 	FPCGExPCGDataAssetMachinery MakeMachinery(UPCGExAssetCollection* Host);
 
@@ -384,6 +387,10 @@ public:
 
 	/** Legacy fixed members -> SharedSlots. */
 	virtual void PostLoad() override;
+
+	/** EntryId that last wrote each external export this session. Not saved, not undone: an export's file is
+	 *  neither. Lets a row tell that another one took over its export's name while it was deleted. */
+	TMap<FSoftObjectPath, int32> ExportWriters;
 
 private:
 	/** OnHostSerializeSave_Begin/End restore buffer -- see FPCGExPCGDataEntryScrubKeep. */
@@ -533,6 +540,17 @@ public:
 	 *  ExportFolder. SINGLE source of the format -- typed collection and type state both
 	 *  compose their machinery through this. */
 	static FString MakeExternalAssetPrefixFor(const UPCGExAssetCollection* Host);
+
+	/**
+	 * Number each row's external assets are named with (<Prefix>_E%03d_...). A row keeps the one its assets already
+	 * carry, wherever it moves: named by index, a row exported after another was deleted or moved would write over a
+	 * sibling's assets. A row without any takes its index when free, else the first free number past the rows.
+	 */
+	static TArray<int32> ResolveExportNumbers(TConstArrayView<const FPCGExPCGDataAssetCollectionEntry*> InEntries, const FString& Prefix);
+
+	/** ResolveExportNumbers' answer for the row whose ExportedDataAsset is InExport, for exporters that name assets of
+	 *  their own after it. INDEX_NONE when no row holds it. */
+	static int32 FindExportNumber(const UPCGExAssetCollection* Host, const UPCGDataAsset* InExport);
 
 	/** External-mode save-scrub cores (see Serialize). Scrub* records the slots and current
 	 *  values into the keep-buffer and nulls the live refs; Restore* writes them back and

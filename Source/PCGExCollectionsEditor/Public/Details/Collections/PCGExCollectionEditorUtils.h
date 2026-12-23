@@ -70,6 +70,13 @@ namespace PCGExCollectionEditorUtils
 	 */
 	PCGEXCOLLECTIONSEDITOR_API bool EnsureEntryIds(UPCGExAssetCollection* InCollection, bool bNotify);
 
+	/** Names rows an automatic re-stage would have covered, when the settings leave that to the user. No-op without rows. */
+	PCGEXCOLLECTIONSEDITOR_API void WarnRowsNotRestaged(const UPCGExAssetCollection* InCollection, TConstArrayView<int32> Indices, const TCHAR* Reason);
+
+	/** WarnRowsNotRestaged for the rows whose source changed since they were staged, and those edited without being
+	 *  staged. Re-stages nothing, dirties nothing. */
+	PCGEXCOLLECTIONSEDITOR_API void ReportStaleEntries(const UPCGExAssetCollection* InCollection);
+
 #pragma region Tools
 
 	/** Sort collection by weights in ascending order. */

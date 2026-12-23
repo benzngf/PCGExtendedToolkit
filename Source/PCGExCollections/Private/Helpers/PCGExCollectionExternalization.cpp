@@ -47,6 +47,11 @@ namespace PCGExSharedCompact
 		return Healed;
 	}
 
+	bool IsExternalizedAs(const UObject* Source, const FString& DesiredPackagePath, const FString& DesiredAssetName)
+	{
+		return Source && Source->GetName() == DesiredAssetName && Source->GetOutermost()->GetName() == ResolveStaleMountPoint(DesiredPackagePath, Source);
+	}
+
 	FSoftObjectPath ExternalizeUObject(UObject* Source, const FString& DesiredPackagePath, const FString& DesiredAssetName)
 	{
 #if WITH_EDITOR

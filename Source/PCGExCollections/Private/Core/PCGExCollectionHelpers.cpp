@@ -726,7 +726,11 @@ namespace PCGExCollectionHelpers
 			return;
 		}
 
-		static_cast<FPCGExAssetCollectionEntry*>(StructMemory)->EDITOR_OnCopied(static_cast<const FPCGExAssetCollectionEntry*>(OriginalMemory));
+		FPCGExAssetCollectionEntry* Copy = static_cast<FPCGExAssetCollectionEntry*>(StructMemory);
+		Copy->EDITOR_OnCopied(static_cast<const FPCGExAssetCollectionEntry*>(OriginalMemory));
+
+		// Staged in another place, under another host's settings: nothing recorded for this one.
+		Copy->StagingInputDigest = 0;
 
 		if (!OriginalMemory)
 		{

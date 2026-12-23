@@ -6,6 +6,7 @@
 #include "Widgets/PCGExAssetPickerMenu.h"
 
 #include "ContentBrowserModule.h"
+#include "PCGExLog.h"
 #include "IContentBrowserSingleton.h"
 #include "Modules/ModuleManager.h"
 #include "PropertyHandle.h"
@@ -207,6 +208,30 @@ namespace PCGExCollectionEditorUtils
 			FSlateNotificationManager::Get().AddNotification(Info);
 		}
 		return true;
+	}
+
+	void WarnRowsNotRestaged(const UPCGExAssetCollection* InCollection, const TConstArrayView<int32> Indices, const TCHAR* Reason)
+	{
+		if (InCollection && !Indices.IsEmpty())
+		{
+			UE_LOG(LogPCGEx, Warning, TEXT("'%s': %d rows are stale (%s) and were not re-staged: %s. Rebuild them from the collection editor or a bake script."),
+			       *InCollection->GetPathName(), Indices.Num(), Reason, *InCollection->EDITOR_DescribeEntries(Indices));
+		}
+	}
+
+	void ReportStaleEntries(const UPCGExAssetCollection* InCollection)
+	{
+		if (!InCollection)
+		{
+			return;
+		}
+		TArray<int32> Stale;
+		InCollection->EDITOR_GetStaleEntries(Stale);
+		WarnRowsNotRestaged(InCollection, Stale, TEXT("their source changed"));
+
+		TArray<int32> Unstaged;
+		InCollection->EDITOR_GetUnstagedEntries(Unstaged);
+		WarnRowsNotRestaged(InCollection, Unstaged, TEXT("edited but never staged from their current settings"));
 	}
 
 	void AddBrowserSelection(UPCGExAssetCollection* InCollection)

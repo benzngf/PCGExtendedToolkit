@@ -684,6 +684,34 @@ void FPCGExPCGDataAssetCollectionEntry::EDITOR_GetSourceAssetPaths(TSet<FSoftObj
 	}
 }
 
+bool FPCGExPCGDataAssetCollectionEntry::EDITOR_IsStagingIntact(const UPCGExAssetCollection* Host) const
+{
+	if (bIsSubCollection || Source == EPCGExDataAssetEntrySource::DataAsset || Staging.Path.IsNull())
+	{
+		return true;
+	}
+
+	const FSoftObjectPath ExternalPath = ExternalExportedDataAsset.ToSoftObjectPath();
+	if (!ExternalPath.IsNull())
+	{
+		const UPCGExPCGDataTypeState* TypeState = Host->FindTypeState<UPCGExPCGDataTypeState>();
+		const int32* Writer = TypeState ? TypeState->ExportWriters.Find(ExternalPath) : nullptr;
+		if (Writer && *Writer != EntryId)
+		{
+			return false;
+		}
+	}
+
+	// Not loaded back: the external asset stands for it.
+	if (!ExportedDataAsset)
+	{
+		return !ExternalPath.IsNull();
+	}
+
+	// A replaced export is moved to the transient package, where an undo's ref still finds it.
+	return ExportedDataAsset->IsIn(Host) || FSoftObjectPath(ExportedDataAsset) == ExternalPath;
+}
+
 FSoftObjectPath FPCGExPCGDataAssetCollectionEntry::EDITOR_GetThumbnailAssetPath() const
 {
 	if (bIsSubCollection)
@@ -886,7 +914,8 @@ namespace PCGExSharedCompact
 
 	// Merge every entry's captured contributions for one slot into its deduplicated shared collection
 	// (identity via the policy's Hash + Equals), then rewrite Tag_EntryIdx on the slot's pin against the
-	// resulting shared indices. Tags/Category on existing shared entries are preserved across rebuilds
+	// resulting shared indices. Exports left as they are on disk keep valid hashes: unless every export is being
+	// rebuilt, existing shared entries keep their index. Tags/Category on them are preserved across rebuilds
 	// when identity survives; Category and EntryId also follow the policy's IsSuccessor. Deterministic
 	// ordering: by content-derived SortKey ascending -- stable across cold cooks and editor restarts
 	// (does NOT depend on the per-process FName hash).
@@ -1041,6 +1070,69 @@ namespace PCGExSharedCompact
 		{
 			return A.SortKey < B.SortKey;
 		});
+
+		// An export outside the host sits in its own package and is not rebuilt now: re-ordering the shared entries would
+		// break its hashes, or force every sibling's file to be loaded and saved for one row's edit. Previous entries keep
+		// their index, new ones take the ones nothing uses anymore, then the end. Sorted order returns with a full rebuild.
+		const bool bKeepIndices = bExternalActive && Entries.ContainsByPredicate([Outer](const FPCGExPCGDataAssetCollectionEntry* E)
+		{
+			return E->ExportedDataAsset ? !E->ExportedDataAsset->IsIn(Outer) : !E->ExternalExportedDataAsset.IsNull();
+		});
+		if (bKeepIndices && !PreservedByHash.IsEmpty())
+		{
+			TArray<const FPreserved*> PreviousEntries;
+			PreviousEntries.SetNumZeroed(SharedCollection->NumEntries());
+			TArray<uint32> PreviousHashes;
+			PreviousHashes.SetNumZeroed(PreviousEntries.Num());
+			for (const TPair<uint32, TArray<FPreserved>>& Pair : PreservedByHash)
+			{
+				for (const FPreserved& P : Pair.Value)
+				{
+					PreviousEntries[P.Index] = &P;
+					PreviousHashes[P.Index] = Pair.Key;
+				}
+			}
+
+			TArray<FGroup> Kept;
+			Kept.SetNum(PreviousEntries.Num());
+			TArray<FGroup> Added;
+			for (FGroup& G : AllGroups)
+			{
+				const int32 Index = PreviousEntries.IndexOfByPredicate([&](const FPreserved* P)
+				{
+					return P && PreviousHashes[P->Index] == G.Hash && !Kept[P->Index].Representative
+						&& Policy.Equals(*P->Identity.GetPtr<FPCGExAssetCollectionEntry>(), *G.Representative);
+				});
+				(Index != INDEX_NONE ? Kept[Index] : Added.AddDefaulted_GetRef()) = MoveTemp(G);
+			}
+
+			int32 NextAdded = 0;
+			for (int32 i = 0; i < Kept.Num() && NextAdded < Added.Num(); i++)
+			{
+				if (!Kept[i].Representative)
+				{
+					Kept[i] = MoveTemp(Added[NextAdded++]);
+				}
+			}
+			while (!Kept.IsEmpty() && !Kept.Last().Representative)
+			{
+				Kept.Pop(EAllowShrinking::No);
+			}
+			for (int32 i = 0; i < Kept.Num(); i++)
+			{
+				if (!Kept[i].Representative && PreviousEntries[i])
+				{
+					// Unused, holding the place of the entries after it.
+					Kept[i].Hash = PreviousHashes[i];
+					Kept[i].Representative = PreviousEntries[i]->Identity.GetPtr<FPCGExAssetCollectionEntry>();
+				}
+			}
+			for (; NextAdded < Added.Num(); NextAdded++)
+			{
+				Kept.Add(MoveTemp(Added[NextAdded]));
+			}
+			AllGroups = MoveTemp(Kept);
+		}
 
 		TArray<FInstancedStruct> MergedEntries;
 		MergedEntries.Reserve(AllGroups.Num());
@@ -1263,6 +1355,7 @@ namespace PCGExSharedCompact
 			const TArray<int32>& LocalToShared = LocalToSharedByEntry[EntryIdx];
 			const TArray<int32>& LocalPicks = Capture->LocalPicks;
 			const int32 N = FMath::Min(LocalPicks.Num(), MetaEntries.Num());
+			bool bRewritten = false;
 			for (int32 i = 0; i < N; i++)
 			{
 				const int32 Packed = LocalPicks[i];
@@ -1286,8 +1379,18 @@ namespace PCGExSharedCompact
 				{
 					continue;
 				}
-				const uint64 Hash = Packer.GetPickIdx(SharedCollection, static_cast<int16>(SharedIdx), Sec);
-				EntryHashAttr->SetValue(MetaEntries[i], static_cast<int64>(Hash));
+				const int64 Hash = static_cast<int64>(Packer.GetPickIdx(SharedCollection, static_cast<int16>(SharedIdx), Sec));
+				if (EntryHashAttr->GetValueFromItemKey(MetaEntries[i]) != Hash)
+				{
+					EntryHashAttr->SetValue(MetaEntries[i], Hash);
+					bRewritten = true;
+				}
+			}
+
+			// One already externalized is skipped by the externalization that follows.
+			if (bRewritten && !Entry.ExportedDataAsset->IsIn(Outer))
+			{
+				(void)Entry.ExportedDataAsset->MarkPackageDirty();
 			}
 		}
 	}
@@ -1368,6 +1471,85 @@ FString UPCGExPCGDataAssetCollection::MakeExternalAssetPrefixFor(const UPCGExAss
 	return FString::Printf(TEXT("G_%08X"), Host ? Host->GetCollectionGUID() : 0u);
 }
 
+TArray<int32> UPCGExPCGDataAssetCollection::ResolveExportNumbers(const TConstArrayView<const FPCGExPCGDataAssetCollectionEntry*> InEntries, const FString& Prefix)
+{
+	const FString RowPrefix = Prefix + TEXT("_E");
+	auto ReadNumber = [&RowPrefix](const FSoftObjectPath& Path) -> int32
+	{
+		const FString Name = Path.GetAssetName();
+		int32 End = RowPrefix.Len();
+		while (End < Name.Len() && FChar::IsDigit(Name[End]))
+		{
+			End++;
+		}
+		const bool bRowName = Name.StartsWith(RowPrefix) && End > RowPrefix.Len() && End < Name.Len() && Name[End] == TEXT('_');
+		return bRowName ? FCString::Atoi(*Name.Mid(RowPrefix.Len(), End - RowPrefix.Len())) : INDEX_NONE;
+	};
+
+	TArray<int32> Numbers;
+	Numbers.Init(INDEX_NONE, InEntries.Num());
+	TSet<int32> Taken;
+	for (int32 i = 0; i < InEntries.Num(); i++)
+	{
+		int32 Number = ReadNumber(InEntries[i]->ExternalExportedDataAsset.ToSoftObjectPath());
+		for (const FPCGExExportCollectionSlot& Slot : InEntries[i]->EmbeddedSlots)
+		{
+			if (Number == INDEX_NONE)
+			{
+				Number = ReadNumber(Slot.External.ToSoftObjectPath());
+			}
+		}
+		if (Number != INDEX_NONE && !Taken.Contains(Number))
+		{
+			Taken.Add(Number);
+			Numbers[i] = Number;
+		}
+	}
+
+	// Own index first, so that a collection never reordered keeps number == index.
+	for (int32 i = 0; i < Numbers.Num(); i++)
+	{
+		if (Numbers[i] == INDEX_NONE && !Taken.Contains(i))
+		{
+			Taken.Add(i);
+			Numbers[i] = i;
+		}
+	}
+	int32 Next = InEntries.Num();
+	for (int32& Number : Numbers)
+	{
+		if (Number == INDEX_NONE)
+		{
+			while (Taken.Contains(Next))
+			{
+				Next++;
+			}
+			Taken.Add(Next);
+			Number = Next;
+		}
+	}
+	return Numbers;
+}
+
+int32 UPCGExPCGDataAssetCollection::FindExportNumber(const UPCGExAssetCollection* Host, const UPCGDataAsset* InExport)
+{
+	if (!Host || !InExport)
+	{
+		return INDEX_NONE;
+	}
+
+	TArray<const FPCGExPCGDataAssetCollectionEntry*> Rows;
+	Host->ForEachEntry([&Rows](const FPCGExAssetCollectionEntry* Entry, int32)
+	{
+		if (Entry && Entry->IsType(PCGExAssetCollection::TypeIds::PCGDataAsset))
+		{
+			Rows.Add(static_cast<const FPCGExPCGDataAssetCollectionEntry*>(Entry));
+		}
+	});
+	const int32 Row = Rows.IndexOfByPredicate([InExport](const FPCGExPCGDataAssetCollectionEntry* Entry) { return Entry->ExportedDataAsset == InExport; });
+	return Row != INDEX_NONE ? ResolveExportNumbers(Rows, MakeExternalAssetPrefixFor(Host))[Row] : INDEX_NONE;
+}
+
 void UPCGExPCGDataAssetCollection::CompactSharedFor(FPCGExPCGDataAssetMachinery& State)
 {
 #if WITH_EDITOR
@@ -1420,6 +1602,12 @@ void UPCGExPCGDataAssetCollection::RebuildCollectionMapsFor(FPCGExPCGDataAssetMa
 	{
 		FPCGExPCGDataAssetCollectionEntry& Entry = *EntryPtr;
 		if (!Entry.ExportedDataAsset)
+		{
+			continue;
+		}
+
+		// Externalized by an earlier rebuild, map included: the collections it names have not moved since.
+		if (State.bExternalActive && !Entry.ExportedDataAsset->IsIn(State.Host))
 		{
 			continue;
 		}
@@ -1484,6 +1672,7 @@ void UPCGExPCGDataAssetCollection::ExternalizeSlotCollectionsFor(FPCGExPCGDataAs
 
 	// Per-entry slots. Done before RebuildCollectionMaps so the soft paths the packer bakes into
 	// the CollectionMap pin already point at the external assets.
+	const TArray<int32> ExportNumbers = ResolveExportNumbers(State.Entries, GuidPrefix);
 	for (int32 EntryIdx = 0; EntryIdx < State.Entries.Num(); EntryIdx++)
 	{
 		FPCGExPCGDataAssetCollectionEntry& Entry = *State.Entries[EntryIdx];
@@ -1493,8 +1682,15 @@ void UPCGExPCGDataAssetCollection::ExternalizeSlotCollectionsFor(FPCGExPCGDataAs
 			{
 				continue;
 			}
+
+			// In its own package since an earlier rebuild: an export that ran would have moved it back into the row's.
+			const FString AssetName = FString::Printf(TEXT("%s_E%03d_%s"), *GuidPrefix, ExportNumbers[EntryIdx], *Slot.SlotId.ToString());
+			if (PCGExSharedCompact::IsExternalizedAs(Slot.Collection, FolderPath / AssetName, AssetName) && Slot.Collection->CookScope == HostCookScope)
+			{
+				continue;
+			}
+
 			Slot.Collection->CookScope = HostCookScope;
-			const FString AssetName = FString::Printf(TEXT("%s_E%03d_%s"), *GuidPrefix, EntryIdx, *Slot.SlotId.ToString());
 			Slot.External = TSoftObjectPtr<UPCGExAssetCollection>(PCGExSharedCompact::ExternalizeUObject(Slot.Collection, FolderPath / AssetName, AssetName));
 		}
 	}
@@ -1512,6 +1708,7 @@ void UPCGExPCGDataAssetCollection::ExternalizeExportedDataAssetsFor(FPCGExPCGDat
 	const FString& FolderPath = State.ExportFolderPath;
 	const FString& GuidPrefix = State.ExternalAssetPrefix;
 
+	const TArray<int32> ExportNumbers = ResolveExportNumbers(State.Entries, GuidPrefix);
 	for (int32 EntryIdx = 0; EntryIdx < State.Entries.Num(); EntryIdx++)
 	{
 		FPCGExPCGDataAssetCollectionEntry& Entry = *State.Entries[EntryIdx];
@@ -1520,8 +1717,20 @@ void UPCGExPCGDataAssetCollection::ExternalizeExportedDataAssetsFor(FPCGExPCGDat
 			continue;
 		}
 
-		const FString AssetName = FString::Printf(TEXT("%s_E%03d_Data"), *GuidPrefix, EntryIdx);
-		Entry.ExternalExportedDataAsset = PCGExSharedCompact::ExternalizeUObject(Entry.ExportedDataAsset, FolderPath / AssetName, AssetName);
+		const FString AssetName = FString::Printf(TEXT("%s_E%03d_Data"), *GuidPrefix, ExportNumbers[EntryIdx]);
+		if (PCGExSharedCompact::IsExternalizedAs(Entry.ExportedDataAsset, FolderPath / AssetName, AssetName))
+		{
+			// Not exported again since: left alone, so that one row's edit dirties one row's assets.
+			Entry.ExternalExportedDataAsset = Entry.ExportedDataAsset;
+		}
+		else
+		{
+			Entry.ExternalExportedDataAsset = PCGExSharedCompact::ExternalizeUObject(Entry.ExportedDataAsset, FolderPath / AssetName, AssetName);
+			if (State.ExportWriters)
+			{
+				State.ExportWriters->Add(Entry.ExternalExportedDataAsset.ToSoftObjectPath(), Entry.EntryId);
+			}
+		}
 
 		// Staging.Path is the runtime soft-load address for this entry. Repoint it at the
 		// external location so LoadPCGData soft-loads from the external uasset, not the
@@ -1668,11 +1877,14 @@ void UPCGExPCGDataAssetCollection::DealiasEntryStorageFor(FPCGExPCGDataAssetMach
 	TMap<const UObject*, int32> ObjectOwners;
 	TMap<FSoftObjectPath, int32> PathOwners;
 
-	auto ClaimObject = [&ObjectOwners, Host](const UObject* Object, const int32 Row)
+	// ExternalPath: where the row says it stored the object. After an external rebuild the live ref points there, outside
+	// the host, and is as much the row's as an embedded one.
+	auto ClaimObject = [&ObjectOwners, &HostPrefix, Host](const UObject* Object, const int32 Row, const FSoftObjectPath& ExternalPath = FSoftObjectPath())
 	{
 		if (Object && !ObjectOwners.Contains(Object))
 		{
-			ObjectOwners.Add(Object, Object->IsIn(Host) ? Row : INDEX_NONE);
+			const bool bOwnExternal = !ExternalPath.IsNull() && ExternalPath.GetAssetName().StartsWith(HostPrefix) && FSoftObjectPath(Object) == ExternalPath;
+			ObjectOwners.Add(Object, bOwnExternal || Object->IsIn(Host) ? Row : INDEX_NONE);
 		}
 	};
 	auto ClaimPath = [&PathOwners, &HostPrefix](const FSoftObjectPath& Path, const int32 Row)
@@ -1715,7 +1927,7 @@ void UPCGExPCGDataAssetCollection::DealiasEntryStorageFor(FPCGExPCGDataAssetMach
 		{
 			if (Slot.Collection && Entry.ExportedDataAsset && Slot.Collection->IsIn(Entry.ExportedDataAsset))
 			{
-				ClaimObject(Slot.Collection, Row);
+				ClaimObject(Slot.Collection, Row, Slot.External.ToSoftObjectPath());
 			}
 		}
 	}
@@ -1724,11 +1936,11 @@ void UPCGExPCGDataAssetCollection::DealiasEntryStorageFor(FPCGExPCGDataAssetMach
 	for (int32 Row = 0; Row < State.Entries.Num(); Row++)
 	{
 		FPCGExPCGDataAssetCollectionEntry& Entry = *State.Entries[Row];
-		ClaimObject(Entry.ExportedDataAsset, Row);
+		ClaimObject(Entry.ExportedDataAsset, Row, Entry.ExternalExportedDataAsset.ToSoftObjectPath());
 		ClaimPath(Entry.ExternalExportedDataAsset.ToSoftObjectPath(), Row);
 		for (const FPCGExExportCollectionSlot& Slot : Entry.EmbeddedSlots)
 		{
-			ClaimObject(Slot.Collection, Row);
+			ClaimObject(Slot.Collection, Row, Slot.External.ToSoftObjectPath());
 			ClaimPath(Slot.External.ToSoftObjectPath(), Row);
 		}
 		ForEachCaptureObjectRef(Entry, [&ClaimObject, Row](const FObjectPropertyBase*, void*, UObject* Current)
@@ -1757,6 +1969,11 @@ void UPCGExPCGDataAssetCollection::DealiasEntryStorageFor(FPCGExPCGDataAssetMach
 			Entry.ExternalExportedDataAsset.Reset();
 			Entry.Staging.Path.Reset();
 			Dropped.Add(TEXT("external export"));
+		}
+		else if (Dropped.Num() > 0 && !Entry.ExternalExportedDataAsset.IsNull())
+		{
+			// Only the live ref was another's: the row still stages its own external export.
+			Entry.Staging.Path = Entry.ExternalExportedDataAsset.ToSoftObjectPath();
 		}
 		for (FPCGExExportCollectionSlot& Slot : Entry.EmbeddedSlots)
 		{
@@ -2188,6 +2405,7 @@ FPCGExPCGDataAssetMachinery UPCGExPCGDataTypeState::MakeMachinery(UPCGExAssetCol
 	}
 
 	State.SharedSlots = &SharedSlots;
+	State.ExportWriters = &ExportWriters;
 
 	State.bExternalActive = IsExternalActive();
 	State.ExportFolderPath = ExportFolder.Path;
@@ -2317,6 +2535,25 @@ void UPCGExPCGDataTypeState::EDITOR_OnHostPreStagingRebuild(UPCGExAssetCollectio
 void UPCGExPCGDataTypeState::EDITOR_OnHostPostStagingRebuild(UPCGExAssetCollection* Host)
 {
 	FPCGExPCGDataAssetMachinery State = MakeMachinery(Host);
+
+	// External storage and nothing exported this time (a data asset row, a removed row): what is on disk still fits.
+	if (State.bExternalActive)
+	{
+		auto IsInHost = [Host](const UObject* Object) { return Object && Object->IsIn(Host); };
+		auto HasSlotInHost = [&IsInHost](const TArray<FPCGExExportCollectionSlot>& Slots)
+		{
+			return Slots.ContainsByPredicate([&IsInHost](const FPCGExExportCollectionSlot& Slot) { return IsInHost(Slot.Collection); });
+		};
+		const bool bAnyToStore = HasSlotInHost(SharedSlots) || State.Entries.ContainsByPredicate([&](const FPCGExPCGDataAssetCollectionEntry* Entry)
+		{
+			return IsInHost(Entry->ExportedDataAsset) || HasSlotInHost(Entry->EmbeddedSlots);
+		});
+		if (!bAnyToStore)
+		{
+			return;
+		}
+	}
+
 	UPCGExPCGDataAssetCollection::RebuildSharedCollectionsFor(State);
 }
 
@@ -2380,8 +2617,6 @@ void UPCGExPCGDataTypeState::EDITOR_AppendExternalPackages(const UPCGExAssetColl
 
 void UPCGExPCGDataTypeState::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
-	Super::PostEditChangeProperty(PropertyChangedEvent);
-
 	// Ports UPCGExPCGDataAssetCollection::PostEditChangeProperty's external-storage reactions.
 	// The engine's property-node up-walk delivers the edit HERE first, then to the outer host,
 	// whose base PostEditChangeProperty runs the staging rebuild -> post-rebuild state dispatch
@@ -2402,6 +2637,9 @@ void UPCGExPCGDataTypeState::PostEditChangeProperty(FPropertyChangedEvent& Prope
 			UPCGExPCGDataAssetCollection::InternalizeSubobjectsFor(State);
 		}
 	}
+
+	// Last: the notification re-stages the host, which must find the exports back in its package.
+	Super::PostEditChangeProperty(PropertyChangedEvent);
 }
 
 void UPCGExPCGDataTypeState::OnAddedToHost(UPCGExAssetCollection* Host, const UPCGExAssetCollection* SeedSource)

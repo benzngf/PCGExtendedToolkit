@@ -321,6 +321,12 @@ struct PCGEXCOLLECTIONS_API FPCGExAssetCollectionEntry
 	 *  load, forever. 0 = no baseline; read as "not stale", never "changed". */
 	UPROPERTY()
 	uint64 StagingSourceFingerprint = 0;
+
+	/** Digest of the settings this entry was last staged from: its own authored fields and the host's (see
+	 *  UPCGExAssetCollection::EDITOR_ComputeStagingInputs). A mismatch means the row was edited since. 0 = not
+	 *  recorded. Never a change of its own: recording it doesn't dirty. */
+	UPROPERTY()
+	uint64 StagingInputDigest = 0;
 #endif
 
 #pragma endregion
@@ -478,6 +484,13 @@ struct PCGEXCOLLECTIONS_API FPCGExAssetCollectionEntry
 	 * UPCGDataAsset living inside the collection package.
 	 */
 	virtual void EDITOR_GetSourceAssetPaths(TSet<FSoftObjectPath>& OutPaths) const;
+
+	/** Editor-only: false when the generated objects this entry stages are no longer its own (an undo brings back refs
+	 *  to an export since replaced, another row wrote over its external one). Such a row restages like an edited one. */
+	virtual bool EDITOR_IsStagingIntact(const UPCGExAssetCollection* Host) const
+	{
+		return true;
+	}
 
 	/**
 	 * Editor-only: level packages UpdateStaging loads to read from; a batch rebuild keeps such a level loaded until the
@@ -1352,8 +1365,43 @@ public:
 
 	/** Re-stages every entry Filter accepts as ONE session: one pre-rebuild dispatch, one finalize tail.
 	 *  Filter runs again after the pre hooks, which may add or remove entries -- never key it on index.
+	 *  bRowSetChanged: rows were added, removed or moved, so the native post work runs even if no entry changed.
 	 *  Returns the number that changed. */
-	int32 EDITOR_RebuildEntriesStaging(TFunctionRef<bool(const FPCGExAssetCollectionEntry*)> Filter);
+	int32 EDITOR_RebuildEntriesStaging(TFunctionRef<bool(const FPCGExAssetCollectionEntry*)> Filter, bool bRowSetChanged = false);
+
+	/**
+	 * Re-stages only the rows whose staging inputs differ from the ones they were last staged from, and re-stamps the
+	 * index of the rows that moved. What every edit ends in: an edit that feeds no export exports nothing.
+	 * bIncludeUnknown also takes the rows that can't be told apart -- subcollection rows (cheap, and their bounds follow
+	 * the child), rows without a payload struct, rows staged before digests existed. Returns the number that changed.
+	 */
+	int32 EDITOR_RestageChangedEntries(bool bIncludeUnknown);
+
+	/** Inside a staging session, whose own writes are not edits. */
+	bool EDITOR_IsStaging() const
+	{
+		return EDITOR_PostStagingRebuildSuppressDepth > 0;
+	}
+
+	/** Raw indices of the rows never staged from their current inputs, unknown ones aside. Loads nothing. */
+	void EDITOR_GetUnstagedEntries(TArray<int32>& OutIndices) const;
+
+	/** Raw indices of the rows whose source content no longer matches their recorded baseline. Loads nothing. */
+	void EDITOR_GetStaleEntries(TArray<int32>& OutIndices) const;
+
+	/** "3 (Name), 7 (Other)" for log messages. */
+	FString EDITOR_DescribeEntries(TConstArrayView<int32> Indices) const;
+
+	/** Records the current inputs of rows saved before digests existed: how they were staged is unknown, and treating
+	 *  them as edited would re-export every collection on its first edit. Doesn't dirty. Call once loaded. */
+	void EDITOR_AdoptLoadedStaging();
+
+	/** Non-zero while every row re-stages in one session, a new value each time: a generated asset the rows share can
+	 *  restart from empty. In any other session the rows left out still refer to its content. */
+	uint32 EDITOR_GetFullRestageSession() const
+	{
+		return EDITOR_FullRestageSession;
+	}
 
 	/** Source fingerprints by their inputs, shared by back-to-back calls. Scope one to a pass that loads and
 	 *  saves nothing: it never sees the registry change. */
@@ -1456,6 +1504,29 @@ protected:
 	/** The changed-session commit for mutations made by hooks alone: undo/dirty/notify, cache and
 	 *  LastRebuiltUtc -- what the entry-level path does for re-staged entries. */
 	void EDITOR_CommitHookChanges();
+
+	/** Settings of this collection no entry is staged from, so changing them re-stages nothing. Anything not listed
+	 *  re-stages every row. */
+	virtual void EDITOR_GetNonStagingProperties(TSet<const FProperty*>& OutProperties) const;
+
+	/** What the rows of one pass have in common, see EDITOR_ComputeStagingInputs. */
+	struct FStagingInputScope
+	{
+		TSet<const FProperty*> Excluded;
+		uint64 HostDigest = 0;
+		TMap<PCGExAssetCollection::FTypeId, uint64> TypeDigests;
+	};
+
+	void EDITOR_InitStagingInputScope(FStagingInputScope& OutScope) const;
+
+	/** Digest of everything authored that InEntry is staged from: its editable fields except the ones only read at
+	 *  runtime (weight, category, tags, grammar, variations, fitting, property overrides), and the host's settings.
+	 *  0 = the row has no payload struct to read. */
+	uint64 EDITOR_ComputeStagingInputs(const FPCGExAssetCollectionEntry* InEntry, int32 EntryIndex, FStagingInputScope& Scope) const;
+
+	void EDITOR_RecordStagingInputs(FPCGExAssetCollectionEntry* InEntry, int32 EntryIndex, FStagingInputScope& Scope);
+
+	bool EDITOR_NeedsRestage(const FPCGExAssetCollectionEntry* InEntry, int32 EntryIndex, FStagingInputScope& Scope, bool bIncludeUnknown) const;
 
 	/** Sanitize + re-stage one entry and refresh its fingerprint. Snapshots via Modify(false)
 	 *  (no dirty), leaving the dirty decision to the caller. Diffs via CompareScriptStruct rather
@@ -1708,6 +1779,16 @@ protected:
 	 *  to zero. Kept as int32 rather than bool so future nested batch calls work without
 	 *  API changes. */
 	int32 EDITOR_PostStagingRebuildSuppressDepth = 0;
+
+	/** Input digests staged this session, by EntryId. Outlives an undo, which restores the entry's own field along with
+	 *  the settings while the exports stay as they were last written. */
+	TMap<int32, uint64> EDITOR_StagedInputs;
+
+	/** NumEntries() at the last staging pass; INDEX_NONE before the first. */
+	int32 EDITOR_StagedRowCount = INDEX_NONE;
+
+	/** See EDITOR_GetFullRestageSession. */
+	uint32 EDITOR_FullRestageSession = 0;
 
 	/** True while a staging pipeline hook executes (TGuardValue pattern). Rebuilds triggered
 	 *  from inside a hook (e.g. a scripted edit routing through PostEditChangeProperty ->

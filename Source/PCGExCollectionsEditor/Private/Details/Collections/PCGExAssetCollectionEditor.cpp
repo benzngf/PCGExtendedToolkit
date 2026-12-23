@@ -126,9 +126,13 @@ void FPCGExAssetCollectionEditor::InitEditor(UPCGExAssetCollection* InCollection
 
 	// Catch entries whose referenced asset was modified between editor sessions.
 	// Per-entry scope, no-op until a baseline has been established by a manual rebuild.
-	if (GetDefault<UPCGExCollectionsEditorSettings>()->bRebuildStaleEntriesOnOpen)
+	if (GetDefault<UPCGExCollectionsRestageSettings>()->bRebuildStaleEntriesOnOpen)
 	{
 		InCollection->EDITOR_RebuildStaleEntries();
+	}
+	else
+	{
+		PCGExCollectionEditorUtils::ReportStaleEntries(InCollection);
 	}
 
 	const TArray<UObject*> ObjectsToEdit = {InCollection};

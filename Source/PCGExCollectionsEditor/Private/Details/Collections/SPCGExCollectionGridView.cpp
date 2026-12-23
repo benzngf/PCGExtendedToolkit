@@ -1107,7 +1107,7 @@ void SPCGExCollectionGridView::HandleCrossCollectionDrop(
 	}
 
 	// Populate Staging.Path on new rows so thumbnails resolve immediately.
-	TargetColl->EDITOR_RebuildStagingData();
+	TargetColl->EDITOR_RestageChangedEntries(/*bIncludeUnknown=*/ true);
 
 	IncrementalCategoryRefresh();
 	UpdateDetailForSelection();
@@ -1146,7 +1146,7 @@ void SPCGExCollectionGridView::OnAssetDropOnCategory(FName TargetCategory, const
 	bIsBatchOperation = false;
 
 	// Populate Staging.Path for new entries so thumbnails show correctly
-	Coll->EDITOR_RebuildStagingData();
+	Coll->EDITOR_RestageChangedEntries(/*bIncludeUnknown=*/ true);
 
 	StructuralRefresh();
 }
@@ -2520,11 +2520,11 @@ void SPCGExCollectionGridView::ScheduleExternalRefresh()
 			                    const int32 CurrentCount = Collection.IsValid() ? Collection->NumEntries() : 0;
 			                    if (CurrentCount != VisualOrder.Num())
 			                    {
-				                    // Entry count changed externally -- rebuild staging for new entries
+				                    // Entry count changed externally -- re-stage the new entries
 				                    if (UPCGExAssetCollection* Coll = Collection.Get())
 				                    {
 					                    bIsBatchOperation = true;
-					                    Coll->EDITOR_RebuildStagingData();
+					                    Coll->EDITOR_RestageChangedEntries(/*bIncludeUnknown=*/ true);
 					                    bIsBatchOperation = false;
 				                    }
 				                    StructuralRefresh();

@@ -732,8 +732,20 @@ void UPCGExOmniCollection::EDITOR_OnPostStagingRebuild()
 	EDITOR_RunTypeStatesPostStaging();
 }
 
+void UPCGExOmniCollection::EDITOR_GetNonStagingProperties(TSet<const FProperty*>& OutProperties) const
+{
+	Super::EDITOR_GetNonStagingProperties(OutProperties);
+
+	// Read per row type, through GetTypeGlobals and FindTypeState.
+	OutProperties.Add(StaticClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UPCGExOmniCollection, TypeGlobals)));
+	OutProperties.Add(StaticClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UPCGExOmniCollection, TypeStates)));
+}
+
 void UPCGExOmniCollection::EDITOR_RunTypeStatesPreStaging()
 {
+	// Before the rows record what they stage from: the setup is part of it.
+	EDITOR_EnsureTypeSetup();
+
 	for (const TObjectPtr<UPCGExCollectionTypeState>& State : TypeStates)
 	{
 		if (State)
