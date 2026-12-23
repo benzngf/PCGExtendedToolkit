@@ -408,7 +408,8 @@ void FPCGExCollectionsEditorModule::RestagePendingSources()
 			TArray<int32> Outdated;
 			Collection->ForEachEntry([&Outdated, &IsOutdated](const FPCGExAssetCollectionEntry* InEntry, int32 i)
 			{
-				if (InEntry && IsOutdated(InEntry))
+				// Staged by reference: its new content is already what the row points at.
+				if (InEntry && !InEntry->EDITOR_StagesSourceAsset() && IsOutdated(InEntry))
 				{
 					Outdated.Add(i);
 				}

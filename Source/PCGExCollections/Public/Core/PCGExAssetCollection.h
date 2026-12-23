@@ -485,6 +485,13 @@ struct PCGEXCOLLECTIONS_API FPCGExAssetCollectionEntry
 	 */
 	virtual void EDITOR_GetSourceAssetPaths(TSet<FSoftObjectPath>& OutPaths) const;
 
+	/** Editor-only: true when what the entry stages IS its source asset, so new source content reaches it without a
+	 *  re-stage. Its StagingSourceFingerprint then follows the source without counting as a change of the entry. */
+	virtual bool EDITOR_StagesSourceAsset() const
+	{
+		return false;
+	}
+
 	/** Editor-only: false when the generated objects this entry stages are no longer its own (an undo brings back refs
 	 *  to an export since replaced, another row wrote over its external one). Such a row restages like an edited one. */
 	virtual bool EDITOR_IsStagingIntact(const UPCGExAssetCollection* Host) const
@@ -1386,7 +1393,8 @@ public:
 	/** Raw indices of the rows never staged from their current inputs, unknown ones aside. Loads nothing. */
 	void EDITOR_GetUnstagedEntries(TArray<int32>& OutIndices) const;
 
-	/** Raw indices of the rows whose source content no longer matches their recorded baseline. Loads nothing. */
+	/** Raw indices of the rows whose source content no longer matches their recorded baseline, less the ones that stage
+	 *  their source asset itself (what they cache of it, its bounds, may still be out of date). Loads nothing. */
 	void EDITOR_GetStaleEntries(TArray<int32>& OutIndices) const;
 
 	/** "3 (Name), 7 (Other)" for log messages. */

@@ -2965,7 +2965,7 @@ void UPCGExAssetCollection::EDITOR_GetStaleEntries(TArray<int32>& OutIndices) co
 	ForEachEntry([&OutIndices, &FingerprintCache](const FPCGExAssetCollectionEntry* InEntry, int32 i)
 	{
 		// No baseline -- treating it as stale would mass-rebuild the project on first load.
-		if (InEntry->bIsSubCollection || InEntry->StagingSourceFingerprint == 0)
+		if (InEntry->bIsSubCollection || InEntry->StagingSourceFingerprint == 0 || InEntry->EDITOR_StagesSourceAsset())
 		{
 			return;
 		}
@@ -3345,7 +3345,12 @@ bool UPCGExAssetCollection::EDITOR_RestageEntryIfChanged(FPCGExAssetCollectionEn
 	// Refresh even when staging is identical, or the entry re-reports stale on every load -- but
 	// never clobber a good baseline with 0. The registry answers differently at different moments,
 	// so 0 now and a real digest next pass makes the entry oscillate and dirty every rebuild.
-	if (const uint64 Fingerprint = PCGExAssetCollectionFingerprint::Compute(InEntry, nullptr, /*bLoadedMustMatch=*/ true); Fingerprint != 0)
+	uint64 Fingerprint = PCGExAssetCollectionFingerprint::Compute(InEntry, nullptr, /*bLoadedMustMatch=*/ true);
+	if (Fingerprint == 0)
+	{
+		Fingerprint = InEntry->StagingSourceFingerprint;
+	}
+	if (!InEntry->EDITOR_StagesSourceAsset())
 	{
 		InEntry->StagingSourceFingerprint = Fingerprint;
 	}
@@ -3355,6 +3360,7 @@ bool UPCGExAssetCollection::EDITOR_RestageEntryIfChanged(FPCGExAssetCollectionEn
 	// Written once the verdict is in: what the row was staged from is a record, not a change.
 	ON_SCOPE_EXIT
 	{
+		InEntry->StagingSourceFingerprint = Fingerprint;
 		FStagingInputScope Scope;
 		EDITOR_InitStagingInputScope(Scope);
 		EDITOR_RecordStagingInputs(InEntry, EntryIndex, Scope);

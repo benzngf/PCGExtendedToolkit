@@ -168,6 +168,10 @@ struct PCGEXCOLLECTIONS_API FPCGExPCGDataAssetCollectionEntry : public FPCGExAss
 	virtual void EDITOR_Sanitize() override;
 	virtual void EDITOR_OnCopied(const FPCGExAssetCollectionEntry* Original) override;
 	virtual void EDITOR_GetSourceAssetPaths(TSet<FSoftObjectPath>& OutPaths) const override;
+	virtual bool EDITOR_StagesSourceAsset() const override
+	{
+		return !bIsSubCollection && Source == EPCGExDataAssetEntrySource::DataAsset;
+	}
 	virtual bool EDITOR_IsStagingIntact(const UPCGExAssetCollection* Host) const override;
 	virtual FSoftObjectPath EDITOR_GetThumbnailAssetPath() const override;
 	virtual FSoftObjectPath EDITOR_GetActivationAssetPath() const override;
