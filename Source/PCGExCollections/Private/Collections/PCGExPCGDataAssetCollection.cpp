@@ -135,14 +135,6 @@ namespace PCGExPCGDataAssetCollectionInternal
 		}
 	}
 
-	bool HasAnyExport(const TArray<FPCGExPCGDataAssetCollectionEntry*>& Entries)
-	{
-		return Entries.ContainsByPredicate([](const FPCGExPCGDataAssetCollectionEntry* Entry)
-		{
-			return Entry->ExportedDataAsset || !Entry->ExternalExportedDataAsset.IsNull();
-		});
-	}
-
 	/** Compute combined bounds from all spatial data in a PCGDataAsset. */
 	FBox ComputeBoundsFromAsset(const UPCGDataAsset* Asset)
 	{
@@ -316,16 +308,7 @@ bool FPCGExPCGDataAssetCollectionEntry::ExportFromSource(const UPCGExAssetCollec
 	// UPCGBasePointData subobjects in the outer chain that still serialize into the .uasset,
 	// which causes save-time pointer traversal crashes after repeated rebuilds.
 	PCGExPCGDataAssetCollectionInternal::DiscardSubobject(ExportedDataAsset, /*bRetire=*/true);
-
-	// DataAsset rows of other collections reach an embedded export by its object path: the name follows the row's id,
-	// so it survives a re-export. An undo can leave a previous export of the row under that name.
-	UPCGExAssetCollection* Outer = const_cast<UPCGExAssetCollection*>(OwningCollection);
-	const FName ExportName = EntryId != 0 ? FName(FString::Printf(TEXT("Export_%08X"), static_cast<uint32>(EntryId))) : NAME_None;
-	if (UObject* Previous = Outer && !ExportName.IsNone() ? StaticFindObjectFast(nullptr, Outer, ExportName) : nullptr)
-	{
-		Previous->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
-	}
-	ExportedDataAsset = NewObject<UPCGDataAsset>(Outer, ExportName);
+	ExportedDataAsset = NewObject<UPCGDataAsset>(const_cast<UPCGExAssetCollection*>(OwningCollection));
 
 	// Exporter via the type-globals seam, else a transient default. Editor-only data:
 	// cooked builds always take the fallback.
@@ -449,8 +432,6 @@ void FPCGExPCGDataAssetCollectionEntry::UpdateStaging(const UPCGExAssetCollectio
 		Staging.Path = DataAsset.ToSoftObjectPath();
 		TSharedPtr<FStreamableHandle> Handle = PCGExHelpers::LoadBlocking_AnyThreadTpl(DataAsset);
 
-		// The cached pointer may be an export its collection has replaced since, under the same path.
-		DataAsset.ResetWeakPtr();
 		if (const UPCGDataAsset* Asset = DataAsset.Get())
 		{
 			Staging.Bounds = PCGExPCGDataAssetCollectionInternal::ComputeBoundsFromAsset(Asset);
@@ -593,12 +574,14 @@ void FPCGExPCGDataAssetCollectionEntry::EDITOR_Sanitize()
 {
 	FPCGExAssetCollectionEntry::EDITOR_Sanitize();
 
-	// Only the export-backed sources carry an export. Its soft refs go too, or the cook would still follow them.
+	// Only the export-backed sources carry an embedded asset.
 	if (Source == EPCGExDataAssetEntrySource::DataAsset)
 	{
 		ExportedDataAsset = nullptr;
-		ExternalExportedDataAsset.Reset();
-		EmbeddedSlots.Reset();
+		for (FPCGExExportCollectionSlot& Slot : EmbeddedSlots)
+		{
+			Slot.Collection = nullptr;
+		}
 		ResetEditorContributions();
 	}
 }
@@ -1558,13 +1541,6 @@ void UPCGExPCGDataAssetCollection::CompactSharedFor(FPCGExPCGDataAssetMachinery&
 
 	TArray<PCGExLevelExport::FHandlerRegistration> Registrations;
 	PCGExLevelExport::FHandlerRegistry::Get().GetRegistrations(Registrations);
-
-	// Once no row exports anything, no pick is left that names the shared collections.
-	if (!PCGExPCGDataAssetCollectionInternal::HasAnyExport(State.Entries))
-	{
-		State.SharedSlots->Reset();
-		return;
-	}
 
 	for (const PCGExLevelExport::FHandlerRegistration& Registration : Registrations)
 	{
@@ -2553,8 +2529,7 @@ void UPCGExPCGDataTypeState::EDITOR_OnHostPostStagingRebuild(UPCGExAssetCollecti
 		{
 			return IsInHost(Entry->ExportedDataAsset) || HasSlotInHost(Entry->EmbeddedSlots);
 		});
-		const bool bListsLeftOver = !SharedSlots.IsEmpty() && !PCGExPCGDataAssetCollectionInternal::HasAnyExport(State.Entries);
-		if (!bAnyToStore && !bListsLeftOver)
+		if (!bAnyToStore)
 		{
 			return;
 		}
