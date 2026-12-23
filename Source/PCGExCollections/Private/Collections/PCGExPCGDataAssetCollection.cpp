@@ -308,7 +308,16 @@ bool FPCGExPCGDataAssetCollectionEntry::ExportFromSource(const UPCGExAssetCollec
 	// UPCGBasePointData subobjects in the outer chain that still serialize into the .uasset,
 	// which causes save-time pointer traversal crashes after repeated rebuilds.
 	PCGExPCGDataAssetCollectionInternal::DiscardSubobject(ExportedDataAsset, /*bRetire=*/true);
-	ExportedDataAsset = NewObject<UPCGDataAsset>(const_cast<UPCGExAssetCollection*>(OwningCollection));
+
+	// DataAsset rows of other collections reach an embedded export by its object path: the name follows the row's id,
+	// so it survives a re-export. An undo can leave a previous export of the row under that name.
+	UPCGExAssetCollection* Outer = const_cast<UPCGExAssetCollection*>(OwningCollection);
+	const FName ExportName = EntryId != 0 ? FName(FString::Printf(TEXT("Export_%08X"), static_cast<uint32>(EntryId))) : NAME_None;
+	if (UObject* Previous = Outer && !ExportName.IsNone() ? StaticFindObjectFast(nullptr, Outer, ExportName) : nullptr)
+	{
+		Previous->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+	}
+	ExportedDataAsset = NewObject<UPCGDataAsset>(Outer, ExportName);
 
 	// Exporter via the type-globals seam, else a transient default. Editor-only data:
 	// cooked builds always take the fallback.
@@ -432,6 +441,8 @@ void FPCGExPCGDataAssetCollectionEntry::UpdateStaging(const UPCGExAssetCollectio
 		Staging.Path = DataAsset.ToSoftObjectPath();
 		TSharedPtr<FStreamableHandle> Handle = PCGExHelpers::LoadBlocking_AnyThreadTpl(DataAsset);
 
+		// The cached pointer may be an export its collection has replaced since, under the same path.
+		DataAsset.ResetWeakPtr();
 		if (const UPCGDataAsset* Asset = DataAsset.Get())
 		{
 			Staging.Bounds = PCGExPCGDataAssetCollectionInternal::ComputeBoundsFromAsset(Asset);
