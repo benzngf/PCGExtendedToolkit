@@ -2703,20 +2703,9 @@ void UPCGExAssetCollection::EDITOR_SnapshotForComparison(TArray<uint8>& OutBytes
 	Serialize(Ar);
 }
 
-namespace PCGExAssetCollectionSession
-{
-	uint32 NextFullRestage()
-	{
-		static uint32 Serial = 0;
-		Serial = Serial == MAX_uint32 ? 1 : Serial + 1;
-		return Serial;
-	}
-}
-
 void UPCGExAssetCollection::EDITOR_RebuildStagingData()
 {
 	InvalidateCache();
-	TGuardValue<uint32> FullRestage(EDITOR_FullRestageSession, PCGExAssetCollectionSession::NextFullRestage());
 
 	if (EDITOR_PostStagingRebuildSuppressDepth == 0)
 	{
@@ -3287,9 +3276,6 @@ int32 UPCGExAssetCollection::EDITOR_RebuildEntriesStaging(TFunctionRef<bool(cons
 		}
 	});
 
-	const bool bEveryRow = !Indices.IsEmpty() && Indices.Num() == NumEntries();
-	TGuardValue<uint32> FullRestage(EDITOR_FullRestageSession, bEveryRow ? PCGExAssetCollectionSession::NextFullRestage() : EDITOR_FullRestageSession);
-
 	int32 NumChanged = 0;
 	{
 		// Suppress per-entry post-rebuild hook firings; emit one tail call after the batch.
@@ -3405,11 +3391,6 @@ bool UPCGExAssetCollection::EDITOR_RebuildEntryStaging(int32 EntryIndex)
 	TGuardValue<int32> HookSuppressGuard(
 		EDITOR_PostStagingRebuildSuppressDepth,
 		EDITOR_PostStagingRebuildSuppressDepth + (bEDITOR_PipelineDispatchGuard ? 1 : 0));
-
-	// A one-row collection re-stages whole.
-	TGuardValue<uint32> FullRestage(
-		EDITOR_FullRestageSession,
-		EDITOR_FullRestageSession == 0 && NumEntries() == 1 ? PCGExAssetCollectionSession::NextFullRestage() : EDITOR_FullRestageSession);
 
 	// Direct single-entry sessions fire the pre hook themselves; batch loops (stale entries)
 	// already fired it before suppressing.

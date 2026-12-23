@@ -552,10 +552,6 @@ public:
 	 */
 	static TArray<int32> ResolveExportNumbers(TConstArrayView<const FPCGExPCGDataAssetCollectionEntry*> InEntries, const FString& Prefix);
 
-	/** ResolveExportNumbers' answer for the row whose ExportedDataAsset is InExport, for exporters that name assets of
-	 *  their own after it. INDEX_NONE when no row holds it. */
-	static int32 FindExportNumber(const UPCGExAssetCollection* Host, const UPCGDataAsset* InExport);
-
 	/** External-mode save-scrub cores (see Serialize). Scrub* records the slots and current
 	 *  values into the keep-buffer and nulls the live refs; Restore* writes them back and
 	 *  resets the buffer. The pair must bracket exactly one Serialize call on one thread.

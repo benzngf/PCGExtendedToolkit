@@ -1531,25 +1531,6 @@ TArray<int32> UPCGExPCGDataAssetCollection::ResolveExportNumbers(const TConstArr
 	return Numbers;
 }
 
-int32 UPCGExPCGDataAssetCollection::FindExportNumber(const UPCGExAssetCollection* Host, const UPCGDataAsset* InExport)
-{
-	if (!Host || !InExport)
-	{
-		return INDEX_NONE;
-	}
-
-	TArray<const FPCGExPCGDataAssetCollectionEntry*> Rows;
-	Host->ForEachEntry([&Rows](const FPCGExAssetCollectionEntry* Entry, int32)
-	{
-		if (Entry && Entry->IsType(PCGExAssetCollection::TypeIds::PCGDataAsset))
-		{
-			Rows.Add(static_cast<const FPCGExPCGDataAssetCollectionEntry*>(Entry));
-		}
-	});
-	const int32 Row = Rows.IndexOfByPredicate([InExport](const FPCGExPCGDataAssetCollectionEntry* Entry) { return Entry->ExportedDataAsset == InExport; });
-	return Row != INDEX_NONE ? ResolveExportNumbers(Rows, MakeExternalAssetPrefixFor(Host))[Row] : INDEX_NONE;
-}
-
 void UPCGExPCGDataAssetCollection::CompactSharedFor(FPCGExPCGDataAssetMachinery& State)
 {
 #if WITH_EDITOR

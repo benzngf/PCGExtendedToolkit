@@ -1404,13 +1404,6 @@ public:
 	 *  them as edited would re-export every collection on its first edit. Doesn't dirty. Call once loaded. */
 	void EDITOR_AdoptLoadedStaging();
 
-	/** Non-zero while every row re-stages in one session, a new value each time: a generated asset the rows share can
-	 *  restart from empty. In any other session the rows left out still refer to its content. */
-	uint32 EDITOR_GetFullRestageSession() const
-	{
-		return EDITOR_FullRestageSession;
-	}
-
 	/** Source fingerprints by their inputs, shared by back-to-back calls. Scope one to a pass that loads and
 	 *  saves nothing: it never sees the registry change. */
 	struct FSourceFingerprintCache
@@ -1795,9 +1788,6 @@ protected:
 
 	/** NumEntries() at the last staging pass; INDEX_NONE before the first. */
 	int32 EDITOR_StagedRowCount = INDEX_NONE;
-
-	/** See EDITOR_GetFullRestageSession. */
-	uint32 EDITOR_FullRestageSession = 0;
 
 	/** True while a staging pipeline hook executes (TGuardValue pattern). Rebuilds triggered
 	 *  from inside a hook (e.g. a scripted edit routing through PostEditChangeProperty ->
