@@ -3239,6 +3239,7 @@ int32 UPCGExAssetCollection::EDITOR_RestageChangedEntries(const bool bIncludeUnk
 
 	if (bRowSetChanged)
 	{
+		LastRebuiltUtc = FDateTime::UtcNow();
 		InvalidateCache();
 		(void)MarkPackageDirty();
 	}
@@ -3430,6 +3431,7 @@ bool UPCGExAssetCollection::EDITOR_RebuildEntryStaging(int32 EntryIndex)
 
 	if (bChanged)
 	{
+		LastRebuiltUtc = FDateTime::UtcNow();
 		InvalidateCache();
 		(void)MarkPackageDirty();
 		PCGExEditor::NotifyObjectChanged(this);

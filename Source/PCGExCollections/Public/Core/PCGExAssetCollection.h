@@ -1607,7 +1607,8 @@ public:
 	/** Set by EDITOR_NotifyRowsChanged around its PostEditChangeProperty call: row values changed, nothing structural. */
 	bool bEDITOR_RowValuesOnlyEdit = false;
 
-	/** When a full rebuild last actually changed something. Diagnostics only -- staleness is per
+	/** When a re-stage, of one row or all, last actually changed something. Assets built from this
+	 *  collection compare it to tell that they are out of date; staleness of the rows themselves is per
 	 *  entry via StagingSourceFingerprint. Not written on a no-op rebuild, which would rewrite
 	 *  every collection on disk with nothing but a new date. */
 	UPROPERTY()
